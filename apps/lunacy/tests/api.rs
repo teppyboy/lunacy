@@ -156,6 +156,7 @@ fn project(root: &std::path::Path) -> ProjectCfg {
         name: "demo".into(),
         public: false,
         public_logs: false,
+        public_commits: false,
         repo_path: root.join("repo"),
         remote: "origin".into(),
         branch: "master".into(),
@@ -409,6 +410,34 @@ fn assert_guest_run(run: &serde_json::Value, id: &str) {
     );
     assert!(step["name"].is_string());
     assert_eq!(step["status"], "running");
+}
+
+#[test]
+fn guest_commits_are_opt_in_and_independent_of_logs() {
+    let (s, public, _) = guest_server();
+    let get = |path: &str| json(&request(s.port, "GET", path, None, None).body);
+    {
+        let mut shared = s.shared.lock().unwrap();
+        shared.projects[0].github_repo = Some("owner/demo".into());
+        shared.config.projects[0].public_commits = true;
+    }
+    let project = get("/api/projects/demo");
+    assert_eq!(project["github_repo"], "owner/demo");
+    assert_eq!(project["branch"], "master");
+    assert_eq!(project["public_logs"], false);
+    let detail = format!("/api/runs/{}", public.id);
+    for run in [
+        &project["last_run"],
+        &get("/api/projects/demo/runs")[0],
+        &get(&detail),
+    ] {
+        assert_eq!(run["sha"], public.sha);
+        assert_eq!(run["subject"], public.subject);
+        assert!(!run.to_string().contains("sensitive command"));
+        assert!(run.get("trigger_reason").is_none());
+    }
+    s.shared.lock().unwrap().config.projects[0].public_commits = false;
+    assert_guest_run(&get(&detail), &public.id);
 }
 
 #[test]
@@ -2379,6 +2408,19 @@ fn websocket_guest_filters_events_and_rechecks_live_permissions() {
     let initial = subscribe(&mut ws, "subscribe_run", &public.id);
     assert_eq!(initial["type"], "run_updated");
     assert_guest_run(&initial["run"], &public.id);
+    for share in [true, false] {
+        s.shared.lock().unwrap().config.projects[0].public_commits = share;
+        let snapshot = ws_read_json(&mut ws);
+        let update = ws_read_json(&mut ws);
+        assert_eq!(
+            snapshot["projects"][0]["last_run"]["subject"].as_str(),
+            share.then_some(public.subject.as_str())
+        );
+        assert_eq!(
+            update["run"]["sha"].as_str(),
+            share.then_some(public.sha.as_str())
+        );
+    }
     let hub = s.shared.lock().unwrap().ws.clone();
     // A guest sees only changes to its public snapshot, never operator broadcasts.
     hub.emit_config_updated();

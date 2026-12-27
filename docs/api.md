@@ -38,6 +38,8 @@ and disabled logs return indistinguishable 404 responses. Guest status contains 
 - Step: generic name, phase, status and timing. No configured step names, repository metadata,
   error details, secrets or filesystem paths are included in status.
 
+With `project.public_commits = true` (default `false`), a public project also includes `branch` and `github_repo`. All its runs include `sha`, `subject` (first line) and `git_ref`, including history and WebSocket updates. Only enable this if all past and future titles and refs are safe to publish.
+
 Logs require both `public` and `public_logs`. The response contains raw output, not a log file path.
 The operator must guarantee **all historical and future output** is safe to publish, including any
 secrets or paths printed by tools. Leave logs private if you cannot guarantee this.

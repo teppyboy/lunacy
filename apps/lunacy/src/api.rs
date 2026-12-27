@@ -29,8 +29,8 @@ use std::time::Duration;
 
 mod guest;
 pub(crate) use guest::{
-    guest_enabled, guest_log_path, guest_logs_allowed, guest_projects, guest_run, guest_run_json,
-    guest_visible,
+    guest_commits_allowed, guest_enabled, guest_log_path, guest_logs_allowed, guest_projects,
+    guest_run, guest_run_json, guest_visible,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

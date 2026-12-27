@@ -35,6 +35,7 @@ fn project(fx: &common::Fixture, state_dir: &std::path::Path, ci_run: &str) -> P
     ProjectCfg {
         public: false,
         public_logs: false,
+        public_commits: false,
         name: "demo".into(),
         repo_path: fx.work.clone(),
         remote: "origin".into(),
@@ -324,6 +325,7 @@ fn reporting_is_disabled_without_token_or_webhook() {
     let p = ProjectCfg {
         public: false,
         public_logs: false,
+        public_commits: false,
         name: "x".into(),
         repo_path: PathBuf::from("/tmp"),
         remote: "origin".into(),

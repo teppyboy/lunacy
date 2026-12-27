@@ -568,6 +568,11 @@ async fn guest_socket(
                     || next.as_array().is_none_or(|ps| {
                         ps.iter().any(|p| {
                             !api::guest_visible(&state, p["name"].as_str().unwrap_or_default())
+                                || (p.get("branch").is_some()
+                                    && !api::guest_commits_allowed(
+                                        &state,
+                                        p["name"].as_str().unwrap_or_default(),
+                                    ))
                                 || (p["public_logs"] == true
                                     && !api::guest_logs_allowed(
                                         &state,
@@ -598,7 +603,7 @@ async fn guest_socket(
                 .await
                 .map_err(|_| ())?;
             if let Some(run) = run.filter(|r| api::guest_visible(&state, &r.project)) {
-                let next = api::guest_run_json(&run);
+                let next = api::guest_run_json(&state, &run);
                 if previous_run.as_ref() != Some(&next) {
                     send_json(sink, &json!({"type":"run_updated","run":next})).await?;
                     previous_run = Some(next);

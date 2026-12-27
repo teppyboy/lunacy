@@ -64,6 +64,7 @@ fn act_step_runs_the_workflow_and_records_substeps() {
     let project = ProjectCfg {
         public: false,
         public_logs: false,
+        public_commits: false,
         name: "actdemo".into(),
         repo_path: fx.work.clone(),
         remote: "origin".into(),

@@ -97,6 +97,7 @@ cache = true
 [[project]]
 name = "lunarum"
 # public = false         # publish status and run history to guests
+# public_commits = false # share repository, branch, refs, SHAs and all past/future commit titles
 # public_logs = false    # requires public visibility; only if ALL past and future raw output is safe to publish
 repo_path = "/home/tretrauit/workspace/lunarum"
 remote = "origin"

@@ -243,6 +243,8 @@ See [`config.example.toml`](config.example.toml) for a complete, heavily annotat
 
 Set `guest_mode = true` under `[server]` and `public = true` in each `[[project]]` whose name, run IDs, status and timing you want to share. Leave the UI token empty and reconnect, or run `lunacy-cli --guest projects`. Check that an unauthenticated `GET /api/access` returns `{"guest":true}` before sharing the URL.
 
+Set `public_commits = true` on a public project to share its GitHub repository, branch, Git refs, SHAs and past and future commit titles. Leave it off if titles may contain private information.
+
 Logs stay private unless you also set `public_logs = true` on that project. **Only enable this if you can guarantee all historical and future raw output is safe to publish.** Scripts, dependencies and pull requests can print credentials, paths or private data. See the [guest API contract](docs/api.md#guest-access).
 
 ### Deploy artifacts from GitHub Actions

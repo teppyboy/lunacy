@@ -185,13 +185,9 @@ fn card_row(s: &State, k: &Kit, project: &Project, compact: bool) -> El {
         row().w_full().gap(14.0).center_y()
     };
     if let Some(run) = run {
-        let subj = text(if run.subject.is_empty() {
-            "no commit subject".to_string()
-        } else {
-            run.subject.clone()
-        })
-        .font(k.ty.small)
-        .color(k.c.text_muted);
+        let subj = text(widgets::run_title(run))
+            .font(k.ty.small)
+            .color(k.c.text_muted);
         let subj = if compact {
             subj.wrap().min_w(0.0).grow(1.0)
         } else {
@@ -209,7 +205,7 @@ fn card_row(s: &State, k: &Kit, project: &Project, compact: bool) -> El {
                     .center_y()
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(widgets::sha_chip(k, &run.sha))
+                    .children(widgets::run_sha(k, run))
                     .child(subj),
             );
     } else {
@@ -333,7 +329,7 @@ fn card_row(s: &State, k: &Kit, project: &Project, compact: bool) -> El {
         } else {
             name_el.nowrap().truncate()
         })
-        .child(branch_chip)
+        .children((!project.branch.is_empty()).then_some(branch_chip))
         .child(el().grow(1.0));
     if !compact {
         title_row = title_row.children(directly.map(|repo| {
@@ -409,18 +405,34 @@ fn card_row(s: &State, k: &Kit, project: &Project, compact: bool) -> El {
         );
     }
 
-    let repo_line = text(format!(
-        "{} · {}",
-        project.repo_facts(),
-        project.checkout_facts()
-    ))
-    .font(k.ty.small)
-    .color(k.c.text_faint);
-    card = card.child(row().w_full().gap(8.0).center_y().child(if compact {
-        repo_line.wrap_anywhere().shrink()
-    } else {
-        repo_line.nowrap().truncate()
-    }));
+    let checkout = project
+        .upstream_sha
+        .as_deref()
+        .filter(|sha| !sha.is_empty())
+        .map(|sha| {
+            if Some(sha) == project.last_sha.as_deref() {
+                format!("up to date at {}", short_sha(sha))
+            } else {
+                format!("upstream {}", short_sha(sha))
+            }
+        });
+    let facts = [
+        project.github_repo.as_deref().filter(|_| compact),
+        checkout.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ");
+    if !facts.is_empty() {
+        let repo_line = text(facts).font(k.ty.small).color(k.c.text_faint);
+        card = card.child(row().w_full().gap(8.0).center_y().child(if compact {
+            repo_line.wrap_anywhere().shrink()
+        } else {
+            repo_line.nowrap().truncate()
+        }));
+    }
     if let Some(err) = &project.last_error {
         let err_el = text(err.clone())
             .font(k.ty.small)
@@ -447,26 +459,4 @@ fn timing(_k: &Kit, run: &Run) -> String {
 
 fn now() -> u64 {
     crate::model::now_unix()
-}
-
-trait ProjectFacts {
-    fn repo_facts(&self) -> String;
-    fn checkout_facts(&self) -> String;
-}
-
-impl ProjectFacts for Project {
-    fn repo_facts(&self) -> String {
-        match &self.github_repo {
-            Some(repo) => repo.clone(),
-            None => "no GitHub remote".to_string(),
-        }
-    }
-
-    fn checkout_facts(&self) -> String {
-        match (&self.upstream_sha, &self.last_sha) {
-            (Some(up), Some(last)) if up == last => format!("up to date at {}", short_sha(up)),
-            (Some(up), _) => format!("upstream {}", short_sha(up)),
-            (None, _) => "not fetched yet".to_string(),
-        }
-    }
 }

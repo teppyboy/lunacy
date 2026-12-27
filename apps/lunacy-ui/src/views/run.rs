@@ -557,7 +557,7 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
             .children(ref_badge)
             .children(deploy_only_pill)
             .children(trigger_pill)
-            .child(widgets::sha_chip(k, &run.sha))
+            .children(widgets::run_sha(k, run))
             .child(
                 text(widgets::timestamp(run.started_at))
                     .font(k.ty.small)
@@ -618,7 +618,7 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
                             .min_w(0.0),
                     )
                     .child(
-                        text(format!("#{}", run_id_suffix(&run.id)))
+                        text(run_label(run))
                             .font(k.ty.mono)
                             .color(k.c.text_faint)
                             .wrap_anywhere()
@@ -663,7 +663,7 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
         .children(ref_badge)
         .children(deploy_only_pill)
         .children(trigger_pill)
-        .child(widgets::sha_chip(k, &run.sha))
+        .children(widgets::run_sha(k, run))
         .children((!run.subject.is_empty()).then(|| {
             text(run.subject.clone())
                 .font(k.ty.small)
@@ -739,7 +739,7 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
                         .min_w(0.0),
                 )
                 .child(
-                    text(format!("#{}", run_id_suffix(&run.id)))
+                    text(run_label(run))
                         .font(k.ty.mono)
                         .color(k.c.text_faint)
                         .nowrap()
@@ -767,9 +767,11 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
         )
 }
 
-/// `#4f1c2b9` reads better than the whole id.
-fn run_id_suffix(id: &str) -> String {
-    id.rsplit('-').next().unwrap_or(id).to_string()
+fn run_label(run: &Run) -> String {
+    if run.subject.is_empty() {
+        return run.id.clone();
+    }
+    format!("#{}", run.id.rsplit('-').next().unwrap_or(&run.id))
 }
 
 /// `github_url` when the daemon made a check run, otherwise the commit on the project's repo.

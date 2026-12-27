@@ -3246,6 +3246,18 @@ mod tests {
             "project[0].public",
             false
         ));
+        assert!(!crate::paths::get_bool_or(
+            &rt.state.editor.draft,
+            "project[0].public_commits",
+            false
+        ));
+        scroll_to(&mut rt, "field-project[0].public_commits");
+        click(&mut rt, "field-project[0].public_commits");
+        assert!(crate::paths::get_bool_or(
+            &rt.state.editor.draft,
+            "project[0].public_commits",
+            false
+        ));
         scroll_to(&mut rt, "field-project[0].public_logs");
         click(&mut rt, "field-project[0].public_logs");
         assert!(crate::paths::get_bool_or(
@@ -3255,7 +3267,11 @@ mod tests {
         ));
         scroll_to(&mut rt, "project-visibility-0");
         click(&mut rt, "project-visibility-0/segment0");
-        for path in ["project[0].public", "project[0].public_logs"] {
+        for path in [
+            "project[0].public",
+            "project[0].public_logs",
+            "project[0].public_commits",
+        ] {
             assert!(!crate::paths::get_bool_or(
                 &rt.state.editor.draft,
                 path,
@@ -3934,6 +3950,56 @@ mod tests {
         rt.state.bus.cancel();
         rt.state.ws.disconnect();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_history_renders_only_supplied_git_metadata() {
+        for width in [1180.0, 390.0] {
+            for public in [false, true] {
+                let rt = setup_runtime(
+                    |s| {
+                        s.set_access(true);
+                        crate::demo::load(
+                            s,
+                            View::Project {
+                                name: "lunarum".into(),
+                            },
+                        );
+                        s.demo = false;
+                        let p = s.projects.iter_mut().find(|p| p.name == "lunarum").unwrap();
+                        p.branch = if public { "release" } else { "" }.into();
+                        p.github_repo = public.then(|| "team/example".into());
+                        s.runs = vec![crate::model::Run {
+                            project: "lunarum".into(),
+                            id: "run-123".into(),
+                            subject: if public { "Ship update" } else { "" }.into(),
+                            sha: if public { "abcdef123" } else { "" }.into(),
+                            status: crate::model::RunStatus::Success,
+                            ..Default::default()
+                        }];
+                    },
+                    width,
+                    844.0,
+                );
+                assert!(rt.state.is_guest());
+                let els = rt.elements();
+                let row: Vec<_> = els
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, e)| !e.exiting && ancestors_have_key(&els, *i, "run-run-123"))
+                    .filter_map(|(_, e)| e.text.as_deref())
+                    .collect();
+                assert!(
+                    row.contains(&if public { "Ship update" } else { "run-123" }),
+                    "{row:?}"
+                );
+                assert_eq!(row.contains(&"abcdef1"), public);
+                assert!(!row.contains(&""));
+                let labels: Vec<_> = els.iter().filter_map(|e| e.text.as_deref()).collect();
+                assert_eq!(labels.contains(&"release · team/example"), public);
+                assert!(!labels.iter().any(|t| t.contains("no GitHub remote")));
+            }
+        }
     }
 
     #[test]

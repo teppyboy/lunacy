@@ -2811,6 +2811,7 @@ mod tests {
         let project = ProjectCfg {
             public: false,
             public_logs: false,
+            public_commits: false,
             name: "demo".into(),
             repo_path: repo.clone(),
             remote: "origin".into(),
@@ -2980,6 +2981,7 @@ mod tests {
         let project = ProjectCfg {
             public: false,
             public_logs: false,
+            public_commits: false,
             name: "demo".into(),
             repo_path: work.clone(),
             remote: "origin".into(),
@@ -3139,6 +3141,7 @@ mod tests {
         let project = ProjectCfg {
             public: false,
             public_logs: false,
+            public_commits: false,
             name: "paused-demo".into(),
             repo_path: work.clone(),
             remote: "origin".into(),
@@ -3299,6 +3302,7 @@ mod tests {
         let project = ProjectCfg {
             public: false,
             public_logs: false,
+            public_commits: false,
             name: "poll-demo".into(),
             repo_path: work.clone(),
             remote: "origin".into(),
@@ -3501,6 +3505,7 @@ mod tests {
         ProjectCfg {
             public: false,
             public_logs: false,
+            public_commits: false,
             name: name.into(),
             repo_path,
             remote: "origin".into(),

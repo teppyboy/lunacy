@@ -75,7 +75,7 @@ fn disk_run(root: &Path, project: &str, id: &str) -> Option<Run> {
     model::find_run(root, project, id).filter(|r| r.project == project && r.id == id)
 }
 
-fn history(root: &Path, project: &str, limit: usize) -> Vec<Value> {
+fn history(root: &Path, project: &str, limit: usize) -> Vec<Run> {
     let dir = model::project_runs_dir(root, project);
     if !direct_path(root, &dir) {
         return vec![];
@@ -97,7 +97,6 @@ fn history(root: &Path, project: &str, limit: usize) -> Vec<Value> {
         .rev()
         .filter_map(|id| disk_run(root, project, &id))
         .take(limit)
-        .map(|r| guest_run_json(&r))
         .collect()
 }
 
@@ -138,11 +137,30 @@ pub(crate) fn guest_run(state: &ApiState, id: &str) -> Option<Run> {
     (enabled(&shared) && visible(&shared, &run.project)).then_some(run)
 }
 
-pub(crate) fn guest_run_json(run: &Run) -> Value {
-    json!({"id":run.id,"project":run.project,"status":run.status,"started_at":run.started_at,"finished_at":run.finished_at,
+pub(crate) fn guest_commits_allowed(state: &ApiState, name: &str) -> bool {
+    let shared = state.shared.lock().expect("shared");
+    enabled(&shared)
+        && shared
+            .config
+            .project(name)
+            .is_some_and(|p| p.public && p.public_commits)
+}
+
+pub(crate) fn guest_run_json(state: &ApiState, run: &Run) -> Value {
+    run_json(run, guest_commits_allowed(state, &run.project))
+}
+
+fn run_json(run: &Run, commits: bool) -> Value {
+    let mut value = json!({"id":run.id,"project":run.project,"status":run.status,"started_at":run.started_at,"finished_at":run.finished_at,
         "steps": run.steps.iter().enumerate().map(|(i,s)|json!({
             "name":format!("Step {}",i+1),"phase":s.phase,"status":s.status,"duration_ms":s.duration_ms
-        })).collect::<Vec<_>>()})
+        })).collect::<Vec<_>>()});
+    if commits {
+        value["sha"] = json!(run.sha);
+        value["subject"] = json!(run.subject.lines().next().unwrap_or_default());
+        value["git_ref"] = json!(run.git_ref);
+    }
+    value
 }
 
 pub(crate) fn guest_projects(state: &ApiState) -> Value {
@@ -152,12 +170,14 @@ pub(crate) fn guest_projects(state: &ApiState) -> Value {
     }
     Value::Array(shared.projects.iter().filter_map(|p| {
         let cfg = shared.config.project(&p.name).filter(|c|c.public && safe_name(&c.name))?;
-        let project_run = |r:&Run| (r.project == p.name && safe_name(&r.id)).then(||guest_run_json(r));
+        let project_run = |r:&Run| (r.project == p.name && safe_name(&r.id)).then(||run_json(r,cfg.public_commits));
         let current = p.current_run.as_ref().and_then(project_run);
         let active:Vec<_> = if p.active_runs.is_empty() && p.running {current.iter().cloned().collect()} else {p.active_runs.iter().filter_map(|a|project_run(&a.run)).collect()};
-        let last = p.last_run.as_ref().and_then(project_run).or_else(||history(&shared.state_dir,&p.name,1).pop());
-        Some(json!({"name":p.name,"enabled":cfg.is_enabled(),"running":p.running,"public_logs":cfg.public_logs,
-            "current_run":current,"active_runs":active,"last_run":last}))
+        let last = p.last_run.as_ref().and_then(project_run).or_else(||history(&shared.state_dir,&p.name,1).pop().as_ref().and_then(project_run));
+        let mut value=json!({"name":p.name,"enabled":cfg.is_enabled(),"running":p.running,"public_logs":cfg.public_logs,
+            "current_run":current,"active_runs":active,"last_run":last});
+        if cfg.public_commits {value["branch"]=json!(p.branch); value["github_repo"]=json!(p.github_repo);}
+        Some(value)
     }).collect())
 }
 
@@ -191,9 +211,15 @@ pub(super) fn handle(
                 .clamp(1, 200);
             let runs = history(&root, name, limit);
             let shared = state.shared.lock().expect("shared");
-            (enabled(&shared) && visible(&shared, name)).then_some(Value::Array(runs))
+            let cfg = shared
+                .config
+                .project(name)
+                .filter(|p| enabled(&shared) && p.public);
+            cfg.map(|p| Value::Array(runs.iter().map(|r| run_json(r, p.public_commits)).collect()))
         }
-        ["api", "runs", id] => guest_run(state, id).as_ref().map(guest_run_json),
+        ["api", "runs", id] => guest_run(state, id)
+            .as_ref()
+            .map(|r| guest_run_json(state, r)),
         ["api", "runs", id, "steps", index, "log"] => {
             let (Some(run), Ok(index)) = (guest_run(state, id), index.parse()) else {
                 return missing();
@@ -236,7 +262,7 @@ mod tests {
                 expected
             );
         }
-        assert!(!guest_run_json(&run).to_string().contains("hidden"));
+        assert!(!run_json(&run, false).to_string().contains("hidden"));
         for alias in ["../private", "a:b", "a.", "a ", "a\\b"] {
             assert!(!safe_name(alias));
         }

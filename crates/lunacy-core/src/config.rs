@@ -439,6 +439,9 @@ pub struct ProjectCfg {
     /// Only enable if all historical and future raw step output is safe to publish.
     #[serde(default)]
     pub public_logs: bool,
+    /// Share repository, branch, SHA and commit titles with guests.
+    #[serde(default)]
+    pub public_commits: bool,
     pub repo_path: PathBuf,
     #[serde(default = "default_remote")]
     pub remote: String,
@@ -1040,6 +1043,12 @@ impl Config {
         let mut seen = std::collections::BTreeSet::new();
         for (i, p) in self.projects.iter().enumerate() {
             let base = format!("project[{i}]");
+            if p.public_commits && !p.public {
+                return Err(ConfigError::new(
+                    format!("{base}.public_commits"),
+                    "public commits require a public project",
+                ));
+            }
             if p.public_logs && !p.public {
                 return Err(ConfigError::new(
                     format!("{base}.public_logs"),

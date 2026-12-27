@@ -158,7 +158,16 @@ fn header(s: &State, k: &Kit, project: &Project, hair: f32, compact: bool) -> El
         .build(k)
         .key("project-run-now");
 
-    let subtitle = text(format!("{} · {}", project.branch, project.repo_facts()))
+    let metadata = [
+        Some(project.branch.as_str()),
+        project.github_repo.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let subtitle = text(metadata.clone())
         .font(k.ty.small)
         .color(k.c.text_muted)
         .min_w(0.0);
@@ -211,7 +220,7 @@ fn header(s: &State, k: &Kit, project: &Project, hair: f32, compact: bool) -> El
                             .children((!project.enabled).then(|| widgets::paused_pill(k)))
                             .child(status_pill),
                     )
-                    .child(subtitle.wrap_anywhere()),
+                    .children((!metadata.is_empty()).then_some(subtitle.wrap_anywhere())),
             )
             .child({
                 let mut actions = row()
@@ -265,12 +274,12 @@ fn header(s: &State, k: &Kit, project: &Project, hair: f32, compact: bool) -> El
                         .w_full()
                         .gap(6.0)
                         .center_y()
-                        .child(
+                        .children((!project.branch.is_empty()).then(|| {
                             icon(&icons::GIT_BRANCH, 12.0)
                                 .color(k.c.icon_faint)
-                                .a11y_hidden(),
-                        )
-                        .child(subtitle.nowrap().truncate()),
+                                .a11y_hidden()
+                        }))
+                        .children((!metadata.is_empty()).then_some(subtitle.nowrap().truncate())),
                 ),
         )
         .child(back_btn);
@@ -487,7 +496,7 @@ fn current_run(
     for (i, step) in run.steps.iter().enumerate() {
         steps = steps.child(step_line(k, step, active_idx, i, compact));
     }
-    let subj = text(run.subject.clone())
+    let subj = text(widgets::run_title(run))
         .font(k.ty.small)
         .color(k.c.text_muted);
     let ref_badge = widgets::run_ref_badge(k, run, Some(&project.branch));
@@ -555,7 +564,7 @@ fn current_run(
                     .children(ref_badge)
                     .children(deploy_only_pill)
                     .children(trigger_pill)
-                    .child(widgets::sha_chip(k, &run.sha))
+                    .children(widgets::run_sha(k, run))
                     .child(el().grow(1.0))
                     .child(
                         text("Running now")
@@ -563,7 +572,7 @@ fn current_run(
                             .color(theme::status(k).running),
                     ),
             )
-            .children((!run.subject.is_empty()).then_some(subj.wrap()))
+            .child(subj.wrap())
             .children(trigger_reason)
     } else {
         col()
@@ -584,7 +593,7 @@ fn current_run(
                     .children(ref_badge)
                     .children(deploy_only_pill)
                     .children(trigger_pill)
-                    .child(widgets::sha_chip(k, &run.sha))
+                    .children(widgets::run_sha(k, run))
                     .child(subj.nowrap().truncate().min_w(0.0).grow(1.0))
                     .child(
                         text("Running now")
@@ -679,11 +688,7 @@ fn run_row(
         Some(ms) => duration(ms),
         None => format!("{}…", ago(crate::model::now_unix(), run.started_at)),
     };
-    let subject = if run.subject.is_empty() {
-        "(no subject)".to_string()
-    } else {
-        run.subject.clone()
-    };
+    let subject = widgets::run_title(run);
     let ref_badge = widgets::run_ref_badge(k, run, Some(default_branch));
     let deploy_only_pill = run.deploy_only.then(|| widgets::deploy_only_pill(k));
     let trigger_pill = widgets::trigger_pill(k, run, format!("run-trigger-{}", run.id));
@@ -757,7 +762,7 @@ fn run_row(
                     .children(ref_badge)
                     .children(deploy_only_pill)
                     .children(trigger_pill)
-                    .child(widgets::sha_chip(k, &run.sha))
+                    .children(widgets::run_sha(k, run))
                     .child(
                         text(widgets::timestamp(run.started_at))
                             .font(k.ty.small)
@@ -830,7 +835,7 @@ fn run_row(
                             .min_w(0.0)
                     })),
             )
-            .child(widgets::sha_chip(k, &run.sha))
+            .children(widgets::run_sha(k, run))
             .child(
                 text(widgets::timestamp(run.started_at))
                     .font(k.ty.small)
@@ -850,16 +855,4 @@ fn run_row(
         r = r.border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
     }
     r
-}
-
-trait ProjectFacts {
-    fn repo_facts(&self) -> String;
-}
-
-impl ProjectFacts for Project {
-    fn repo_facts(&self) -> String {
-        self.github_repo
-            .clone()
-            .unwrap_or_else(|| "no GitHub remote".into())
-    }
 }

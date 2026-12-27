@@ -1708,6 +1708,8 @@ fn projects_detail(s: &State, k: &Kit, cx: &mut Cx<State>, compact: bool) -> El 
     ));
     let public_path = format!("{base}.public");
     let logs_path = format!("{base}.public_logs");
+    let commits_path = format!("{base}.public_commits");
+    let clear_commits = commits_path.clone();
     let public = crate::paths::get_bool_or(&e.draft, &public_path, false);
     let clear_logs = logs_path.clone();
     c = c.child(widgets::labelled(
@@ -1729,12 +1731,17 @@ fn projects_detail(s: &State, k: &Kit, cx: &mut Cx<State>, compact: bool) -> El 
                 crate::paths::set_bool(&mut s.editor.draft, &public_path, picked == 1);
                 if picked == 0 {
                     crate::paths::set_bool(&mut s.editor.draft, &clear_logs, false);
+                    crate::paths::set_bool(&mut s.editor.draft, &clear_commits, false);
                 }
             },
         )
         .key(format!("project-visibility-{i}")),
     ));
     if public {
+        let commits = crate::paths::get_bool_or(&e.draft, &commits_path, false);
+        c = c.child(toggle_row(k, compact, &format!("field-{commits_path}"), "Public commits",
+            Some("Shares past and future commit subjects, SHAs, branches and repository names with guests. Subjects may contain private information."), commits,
+            move |s, _| crate::paths::set_bool(&mut s.editor.draft, &commits_path, !commits)));
         let logs = crate::paths::get_bool_or(&e.draft, &logs_path, false);
         c=c.child(toggle_row(k,compact,&format!("field-{logs_path}"),"Public logs",
             Some("Shares all past and future raw logs with guests. Leave off if output may contain secrets or private paths."),logs,

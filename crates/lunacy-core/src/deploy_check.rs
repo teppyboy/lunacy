@@ -1020,6 +1020,7 @@ mod tests {
         ProjectCfg {
             public: false,
             public_logs: false,
+            public_commits: false,
             name: "demo".into(),
             repo_path,
             remote: "origin".into(),

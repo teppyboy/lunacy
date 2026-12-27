@@ -1926,6 +1926,7 @@ mod tests {
         let project = ProjectCfg {
             public: false,
             public_logs: false,
+            public_commits: false,
             name: "My App".into(),
             repo_path: repo.clone(),
             remote: "origin".into(),

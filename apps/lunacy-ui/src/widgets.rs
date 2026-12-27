@@ -403,6 +403,18 @@ pub fn mono_chip_icon(k: &Kit, ic: &'static Icon, value: &str) -> El {
         )
 }
 
+pub fn run_title(run: &crate::model::Run) -> String {
+    if run.subject.is_empty() {
+        run.id.clone()
+    } else {
+        run.subject.clone()
+    }
+}
+
+pub fn run_sha(k: &Kit, run: &crate::model::Run) -> Option<El> {
+    (!run.sha.is_empty()).then(|| sha_chip(k, &run.sha))
+}
+
 /// A commit SHA chip (`GIT_COMMIT` icon + 7-character short SHA).
 pub fn sha_chip(k: &Kit, sha: &str) -> El {
     mono_chip_icon(k, &icons::GIT_COMMIT, &short_sha(sha))

@@ -3119,6 +3119,37 @@ mod tests {
     }
 
     #[test]
+    fn server_guest_mode_is_opt_in() {
+        let mut rt = setup_runtime(
+            |s| {
+                crate::demo::load(
+                    s,
+                    View::Settings {
+                        page: SettingsPage::Server,
+                    },
+                )
+            },
+            1180.0,
+            900.0,
+        );
+        assert!(!crate::paths::get_bool_or(
+            &rt.state.editor.draft,
+            "server.guest_mode",
+            false
+        ));
+        let (x, y) = rt.find("field-server.guest_mode").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        rt.settle_all();
+        assert!(crate::paths::get_bool_or(
+            &rt.state.editor.draft,
+            "server.guest_mode",
+            false
+        ));
+    }
+
+    #[test]
     fn per_repo_discord_github_enabled_and_runner_controls_write_draft() {
         let click = |rt: &mut Runtime<State>, key: &str| {
             let (x, y) = rt
@@ -3206,6 +3237,30 @@ mod tests {
         for _ in 0..3 {
             rt.frame(0.016);
             rt.settle_all();
+        }
+
+        scroll_to(&mut rt, "project-visibility-0");
+        click(&mut rt, "project-visibility-0/segment1");
+        assert!(crate::paths::get_bool_or(
+            &rt.state.editor.draft,
+            "project[0].public",
+            false
+        ));
+        scroll_to(&mut rt, "field-project[0].public_logs");
+        click(&mut rt, "field-project[0].public_logs");
+        assert!(crate::paths::get_bool_or(
+            &rt.state.editor.draft,
+            "project[0].public_logs",
+            false
+        ));
+        scroll_to(&mut rt, "project-visibility-0");
+        click(&mut rt, "project-visibility-0/segment0");
+        for path in ["project[0].public", "project[0].public_logs"] {
+            assert!(!crate::paths::get_bool_or(
+                &rt.state.editor.draft,
+                path,
+                true
+            ));
         }
 
         // Toggle project[0].enabled off -> false, then back on -> true.

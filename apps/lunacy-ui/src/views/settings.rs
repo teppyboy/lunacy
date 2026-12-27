@@ -360,7 +360,7 @@ fn config_page(s: &State, k: &Kit, page: SettingsPage, cx: &mut Cx<State>, compa
     }
     body = body.child(match page {
         SettingsPage::General => general(s, k, compact),
-        SettingsPage::Server => server(s, k),
+        SettingsPage::Server => server(s, k, compact),
         SettingsPage::Github => github(s, k, compact),
         SettingsPage::Discord => discord(s, k, compact),
         SettingsPage::Act => act(s, k, compact),
@@ -448,7 +448,7 @@ fn general(s: &State, k: &Kit, compact: bool) -> El {
     c
 }
 
-fn server(s: &State, k: &Kit) -> El {
+fn server(s: &State, k: &Kit, compact: bool) -> El {
     let mut c = col().w_full().gap(18.0);
     c = c.child(widgets::section(
         k,
@@ -467,7 +467,13 @@ fn server(s: &State, k: &Kit) -> El {
         k,
         "server.token",
         "Bearer token",
-        Some("If set, every /api request needs `Authorization: Bearer <token>`."),
+        Some("Required for operator access when guest mode is on. You can also use a token file."),
+    ));
+    let guest = crate::paths::get_bool_or(&s.editor.draft, "server.guest_mode", false);
+    c = c.child(toggle_row(
+        k, compact, "field-server.guest_mode", "Guest mode",
+        Some("Let visitors without a token view public projects. Only operators can start runs, deploy or change settings."),
+        guest, move |s, _| crate::paths::set_bool(&mut s.editor.draft, "server.guest_mode", !guest),
     ));
     c = c.child(text_field(
         s,
@@ -1700,6 +1706,40 @@ fn projects_detail(s: &State, k: &Kit, cx: &mut Cx<State>, compact: bool) -> El 
             crate::paths::set_bool(&mut s.editor.draft, &enabled_path, !on);
         },
     ));
+    let public_path = format!("{base}.public");
+    let logs_path = format!("{base}.public_logs");
+    let public = crate::paths::get_bool_or(&e.draft, &public_path, false);
+    let clear_logs = logs_path.clone();
+    c = c.child(widgets::labelled(
+        k,
+        "Visibility",
+        Some(
+            if crate::paths::get_bool_or(&e.draft, "server.guest_mode", false) {
+                "Guests can view status and run history for public projects."
+            } else {
+                "Guest mode is off. Enable it in Server to share public projects."
+            },
+        ),
+        widgets::segmented(
+            k,
+            compact,
+            &["Private", "Public"],
+            Some(usize::from(public)),
+            move |s: &mut State, picked, _| {
+                crate::paths::set_bool(&mut s.editor.draft, &public_path, picked == 1);
+                if picked == 0 {
+                    crate::paths::set_bool(&mut s.editor.draft, &clear_logs, false);
+                }
+            },
+        )
+        .key(format!("project-visibility-{i}")),
+    ));
+    if public {
+        let logs = crate::paths::get_bool_or(&e.draft, &logs_path, false);
+        c=c.child(toggle_row(k,compact,&format!("field-{logs_path}"),"Public logs",
+            Some("Shares all past and future raw logs with guests. Leave off if output may contain secrets or private paths."),logs,
+            move |s,_|crate::paths::set_bool(&mut s.editor.draft,&logs_path,!logs)));
+    }
     c = c.child(table_field(
         s,
         k,

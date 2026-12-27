@@ -15,7 +15,13 @@ pub fn view(s: &State, k: &Kit, _cx: &mut Cx<State>, hair: f32, compact: bool) -
         list = list.child(card_row(s, k, project, compact));
     }
 
-    let body: El = if !s.loaded && s.projects.is_empty() {
+    let body: El = if s.read_only() && s.loaded && s.projects.is_empty() {
+        widgets::empty_state(
+            k,
+            "No public projects",
+            "No projects are shared on this server.",
+        )
+    } else if !s.loaded && s.projects.is_empty() {
         match &s.link {
             crate::state::Link::Connecting => widgets::empty_state(k, "Connecting…", "Reaching the daemon."),
             crate::state::Link::Down { .. } | crate::state::Link::Unauthorized => {
@@ -71,6 +77,13 @@ fn header(s: &State, k: &Kit, hair: f32, compact: bool) -> El {
     } else {
         format!("{} projects", s.projects.len())
     };
+    if s.read_only() {
+        return row()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .child(widgets::caption(k, &counts));
+    }
     let force_switch = rune_kit::Switch::new(s.force)
         .label("Force")
         .hide_label()
@@ -203,7 +216,7 @@ fn card_row(s: &State, k: &Kit, project: &Project, compact: bool) -> El {
         facts = facts.child(widgets::pill(k, "Never run", k.c.text_faint));
     }
 
-    let cancel_btn = (state == ProjectState::Running).then(|| {
+    let cancel_btn = (!s.read_only() && state == ProjectState::Running).then(|| {
         let single_run_id = (active_count <= 1)
             .then(|| active_runs.first().map(|cur| cur.id.clone()))
             .flatten();
@@ -370,7 +383,7 @@ fn card_row(s: &State, k: &Kit, project: &Project, compact: bool) -> El {
         if let Some(btn) = cancel_btn {
             actions = actions.child(btn);
         }
-        actions = actions.child(run_btn);
+        actions = actions.children((!s.read_only()).then_some(run_btn));
         card = card.child(facts).child(
             row()
                 .w_full()
@@ -385,7 +398,7 @@ fn card_row(s: &State, k: &Kit, project: &Project, compact: bool) -> El {
         if let Some(btn) = cancel_btn {
             right = right.child(btn);
         }
-        right = right.child(run_btn);
+        right = right.children((!s.read_only()).then_some(run_btn));
         card = card.child(
             row()
                 .w_full()

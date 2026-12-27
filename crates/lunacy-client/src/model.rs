@@ -248,6 +248,8 @@ pub struct Project {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    pub public_logs: bool,
+    #[serde(default)]
     pub branch: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -286,6 +288,7 @@ impl Default for Project {
     fn default() -> Self {
         Self {
             name: String::new(),
+            public_logs: false,
             branch: String::new(),
             enabled: true,
             github_repo: None,
@@ -836,6 +839,15 @@ mod tests {
         .unwrap();
         assert_eq!(new.trigger_reason.as_deref(), Some("Retry of r-1 (UI)"));
         assert_eq!(new.trigger_display().as_deref(), Some("Retry of r-1 (UI)"));
+    }
+
+    #[test]
+    fn guest_logs_require_explicit_permission() {
+        let legacy: Project = serde_json::from_str(r#"{"name":"public"}"#).unwrap();
+        assert!(!legacy.public_logs);
+        let public: Project =
+            serde_json::from_str(r#"{"name":"public","public_logs":true}"#).unwrap();
+        assert!(public.public_logs);
     }
 
     #[test]

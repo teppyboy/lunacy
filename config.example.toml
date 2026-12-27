@@ -22,8 +22,10 @@ log_level = "info"       # trace | debug | info | warn | error
 [server]
 # HTTP API + web UI. Remove the whole section to disable it.
 listen = "127.0.0.1:7878"
-# token = ""             # optional bearer token for every /api request
+# Without a token and with guest mode off, anyone can operate the server.
+# token = ""             # operator bearer token
 # token_file = "~/.config/lunacy/api-token"   # or read it from a file
+# guest_mode = false     # true requires a nonempty operator token; guests see public projects only
 # web_root = "apps/lunacy-ui/dist"   # serve the Rune web build at `/`
 # public_url = "http://127.0.0.1:7878"  # makes GitHub check runs link back here
 
@@ -94,6 +96,8 @@ cache = true
 # ---------------------------------------------------------------------------
 [[project]]
 name = "lunarum"
+# public = false         # publish status and run history to guests
+# public_logs = false    # requires public visibility; only if ALL past and future raw output is safe to publish
 repo_path = "/home/tretrauit/workspace/lunarum"
 remote = "origin"
 branch = "master"

@@ -36,6 +36,7 @@ pub fn view(
     compact: bool,
     layout_w: f32,
 ) -> El {
+    let page = s.visible_page(page);
     let page_key = match page {
         SettingsPage::Projects if s.editor.project.is_some() => {
             format!("settings-page-Projects-{}", s.editor.project.unwrap_or(0))
@@ -76,7 +77,9 @@ pub fn view(
     let body = if compact {
         let mut strip = row().gap(6.0).center_y();
         for p in SettingsPage::CONFIG.into_iter().chain(SettingsPage::WINDOW) {
-            strip = strip.child(page_chip(k, s, p));
+            if s.visible_page(p) == p {
+                strip = strip.child(page_chip(k, s, p));
+            }
         }
         col()
             .w_full()
@@ -99,15 +102,17 @@ pub fn view(
             .child(content)
     } else {
         let mut pages_list = col().w_full().gap(1.0).py(10.0);
-        pages_list = pages_list.child(
-            row()
-                .w_full()
-                .px(16.0)
-                .pb(8.0)
-                .child(widgets::caption(k, "CONFIG")),
-        );
-        for p in SettingsPage::CONFIG {
-            pages_list = pages_list.child(page_row(k, s, p));
+        if !s.read_only() {
+            pages_list = pages_list.child(
+                row()
+                    .w_full()
+                    .px(16.0)
+                    .pb(8.0)
+                    .child(widgets::caption(k, "CONFIG")),
+            );
+            for p in SettingsPage::CONFIG {
+                pages_list = pages_list.child(page_row(k, s, p));
+            }
         }
         pages_list = pages_list.child(
             row()
@@ -118,6 +123,9 @@ pub fn view(
                 .child(widgets::caption(k, "THIS WINDOW")),
         );
         for p in SettingsPage::WINDOW {
+            if s.visible_page(p) != p {
+                continue;
+            }
             pages_list = pages_list.child(page_row(k, s, p));
         }
         let pages_w = if layout_w < 960.0 { 172.0 } else { 212.0 };
@@ -2106,7 +2114,7 @@ fn connection_page(s: &State, k: &Kit, compact: bool) -> El {
         text_input_bound(
             k,
             "conn-token",
-            "Token",
+            "Token (optional)",
             &s.ui_token,
             Some(&icons::KEY),
             |s: &mut State| &mut s.ui_token,

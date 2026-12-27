@@ -324,7 +324,9 @@ pub fn view(
     };
 
     let stacked = compact || layout_w < 860.0;
-    let body = if stacked {
+    let body = if !s.logs_allowed(&run.id) {
+        steps_pane(s, k, run, hair, compact, true, layout_w)
+    } else if stacked {
         col()
             .w_full()
             .grow(1.0)
@@ -421,7 +423,7 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
     });
     let cancelling = s.cancelling.as_deref() == Some(run.id.as_str());
     let cancel_id = run.id.clone();
-    let cancel_btn = (run.status == RunStatus::Running).then(|| {
+    let cancel_btn = (!s.read_only() && run.status == RunStatus::Running).then(|| {
         Button::new(if cancelling {
             "Cancelling…"
         } else {
@@ -448,7 +450,7 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
     } else {
         "Already running"
     };
-    let retry_btn = (!run.status.is_running()).then(|| {
+    let retry_btn = (!s.read_only() && !run.status.is_running()).then(|| {
         let retrying_this = s.retrying.as_deref() == Some(run.id.as_str());
         let failed_like = matches!(
             run.status,
@@ -483,28 +485,29 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
             .build(k)
             .key("run-retry")
     });
-    let force_deploy_btn = (!run.status.is_running() && run.pr_number.is_none() && has_deploy_step)
-        .then(|| {
-            let deploying = s.force_deploying.as_deref() == Some(run.id.as_str());
-            let deploy_id = run.id.clone();
-            Button::new(if deploying {
-                "Deploying…"
-            } else {
-                "Force deploy"
-            })
-            .icon(&icons::ROCKET)
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .disabled(deploying || project_at_limit)
-            .help(if project_at_limit {
-                limit_help
-            } else {
-                "Queue a deploy-only run for this commit"
-            })
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| s.force_deploy_run(&deploy_id, tx))
-            .build(k)
-            .key("run-force-deploy")
-        });
+    let force_deploy_btn =
+        (!s.read_only() && !run.status.is_running() && run.pr_number.is_none() && has_deploy_step)
+            .then(|| {
+                let deploying = s.force_deploying.as_deref() == Some(run.id.as_str());
+                let deploy_id = run.id.clone();
+                Button::new(if deploying {
+                    "Deploying…"
+                } else {
+                    "Force deploy"
+                })
+                .icon(&icons::ROCKET)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(deploying || project_at_limit)
+                .help(if project_at_limit {
+                    limit_help
+                } else {
+                    "Queue a deploy-only run for this commit"
+                })
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| s.force_deploy_run(&deploy_id, tx))
+                .build(k)
+                .key("run-force-deploy")
+            });
     let back_btn = Button::new("Back")
         .icon(&icons::ARROW_LEFT)
         .variant(ButtonVariant::Ghost)
@@ -916,6 +919,13 @@ fn step_row(
         } else {
             rune::Color::TRANSPARENT
         })
+        .child(widgets::status_glyph(k, step.status, host))
+        .child(label_col)
+        .child(right);
+    if !s.logs_allowed(&run.id) {
+        return r;
+    }
+    r = r
         .hover(if selected { k.c.layer_03 } else { k.c.hover })
         .press_scale(0.992)
         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
@@ -937,10 +947,7 @@ fn step_row(
                 s.refresh(tx);
             }
         })
-        .cursor(rune::Cursor::Pointer)
-        .child(widgets::status_glyph(k, step.status, host))
-        .child(label_col)
-        .child(right);
+        .cursor(rune::Cursor::Pointer);
     if skipped {
         r = r.help(reason.unwrap_or_else(|| "Skipped".into()));
     }

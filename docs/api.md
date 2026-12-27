@@ -8,7 +8,8 @@ JSON everywhere except logs. Times are unix seconds (u64). Unknown fields must b
 ```toml
 [server]
 listen = "127.0.0.1:7878"   # omit [server] to disable the API
-token = ""                  # optional; if set, every /api request needs `Authorization: Bearer <token>`
+guest_mode = false          # enable read-only public status with an operator token
+# token = "..."             # inline alternative to token_file
 token_file = "~/.config/lunacy/api-token"   # or read the token from a file
 web_root = "apps/lunacy-ui/dist" # optional; static files (Rune web build) served at `/`
 ```
@@ -17,6 +18,29 @@ The daemon adds `Access-Control-Allow-Origin: *` plus `Access-Control-Allow-Head
 and answers `OPTIONS` preflight with 204, so a UI served elsewhere still works.
 
 Errors: non-2xx with `{"error": "message"}`. 401 bad/missing token, 404 unknown project/run, 409 trigger while running.
+
+## Guest access
+
+`server.guest_mode`, `project.public` and `project.public_logs` default to `false`.
+With guest mode off, a tokenless server grants full operator access; a protected server requires
+`Authorization: Bearer <token>` even for `GET /api/access`. Guest mode requires a nonempty operator
+token (inline or from a file). A missing token in the server configuration never grants operator
+access in guest mode. Omit the Authorization header to connect as a guest. A wrong token returns
+401 rather than falling back to guest access.
+
+Guests can GET `/api/access`, `/api/projects`, `/api/projects/{name}`, `/api/projects/{name}/runs`,
+`/api/runs/{id}` and `/api/runs/{id}/steps/{index}/log`. Other operator APIs return 403.
+Only `public = true` projects appear, including their retained runs. Private and unknown resources
+and disabled logs return indistinguishable 404 responses. Guest status contains only:
+
+- Project: `name`, `enabled`, `running`, `current_run`, `active_runs`, `last_run`, `public_logs`.
+- Run (including nested runs): `id`, `project`, `status`, `started_at`, `finished_at`, `steps`.
+- Step: generic name, phase, status and timing. No configured step names, repository metadata,
+  error details, secrets or filesystem paths are included in status.
+
+Logs require both `public` and `public_logs`. The response contains raw output, not a log file path.
+The operator must guarantee **all historical and future output** is safe to publish, including any
+secrets or paths printed by tools. Leave logs private if you cannot guarantee this.
 
 ## Types
 
@@ -100,7 +124,8 @@ Errors: non-2xx with `{"error": "message"}`. 401 bad/missing token, 404 unknown 
 
 | Method | Path | Result |
 |---|---|---|
-| GET | `/api/health` | `{"ok": true, "version": "0.1.0"}` (no auth needed) |
+| GET | `/api/health` | `{"ok": true, "version": "0.1.0"}` (requires operator access when guest mode is enabled) |
+| GET | `/api/access` | `{"guest":true}` for guests, `{"guest":false}` for operators |
 | GET | `/api/projects` | `[Project]` in config order |
 | GET | `/api/projects/{name}` | `Project` |
 | GET | `/api/projects/{name}/runs?limit=20` | `[Run]`, newest first (default 20, max 200) |
@@ -159,7 +184,8 @@ On daemon startup (`Daemon::new`), any persisted run still marked `running` is r
 Real-time updates for projects, runs, live step logs, config reloads, and incoming webhooks (max 64 concurrent connections; periodic server ping every 25 s).
 
 ### Authentication
-- When `server.token` is empty, connections are authenticated immediately on upgrade.
+- Only an open server (guest mode off, no operator token) grants operator access immediately without credentials.
+- In guest mode, upgrade without an Authorization header and send `{"type":"auth","token":""}` as the first frame within 5 seconds. `auth_ok` includes `"guest":true`. Snapshots and updates use the [guest fields](#guest-access). Guests receive no global events or counts. Run subscriptions require a visible run; log subscriptions also require public logs. Private and unknown targets are indistinguishable. Permission changes apply to existing subscriptions.
 - Native clients may pass `Authorization: Bearer <token>` on the upgrade request (an invalid header returns HTTP `401` before upgrading).
 - Browser clients (which cannot set custom headers on `WebSocket`) upgrade without `Authorization` and must send `{"type": "auth", "token": "<token>"}` as the first text frame within 5 seconds. Invalid, unexpected, or timed-out auth frames receive `{"type": "auth_error", "error": "unauthorized"}` and close code `4001`.
 - If `server.token` is added or rotated via `PUT /api/config`, existing WebSocket connections whose token no longer matches receive `auth_error` and close code `4001`.

@@ -55,6 +55,10 @@ impl Drop for Daemon {
 
 /// Two projects: `ok` (CI `true`) and `bad` (CI `false`), plus `slow` (sleeps).
 fn start() -> Daemon {
+    start_with_guest(false)
+}
+
+fn start_with_guest(guest: bool) -> Daemon {
     let turn = DAEMON_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -100,6 +104,13 @@ fn start() -> Daemon {
         project("bad", "echo boom; exit 3"),
         project("slow", "sleep 30"),
     );
+    let config = if guest {
+        config
+            .replace("[server]", "[server]\nguest_mode = true")
+            .replace("name = \"ok\"", "name = \"ok\"\npublic = true")
+    } else {
+        config
+    };
     let config_path = root.join("config.toml");
     std::fs::write(&config_path, config).unwrap();
 
@@ -127,6 +138,28 @@ fn start() -> Daemon {
         std::thread::sleep(Duration::from_millis(100));
     }
     d
+}
+
+#[test]
+fn guest_reads_only_public_projects_and_rejects_operator_commands_locally() {
+    let d = start_with_guest(true);
+    for (token, flags) in [(Some(TOKEN), vec!["--guest"]), (None, vec![])] {
+        let invoke = |args: &[&str]| cli(d.port, token, &[flags.as_slice(), args].concat());
+        let projects = invoke(&["projects"]).json();
+        assert_eq!(projects.as_array().unwrap().len(), 1);
+        assert_eq!(projects[0]["name"], "ok");
+        assert_eq!(invoke(&["status"]).json()["projects"], projects);
+        for args in [
+            vec!["trigger", "ok"],
+            vec!["config", "get"],
+            vec!["doctor"],
+            vec!["webhooks"],
+        ] {
+            let out = invoke(&args);
+            assert_eq!(out.code, 4);
+            assert!(out.err_json()["error"]["http_status"].is_null());
+        }
+    }
 }
 
 struct Out {
@@ -224,9 +257,12 @@ fn reads_and_exit_codes() {
     assert_eq!(cli(d.port, Some(TOKEN), &["no-such-command"]).code, 2);
 
     // doctor: auth failure is reported and exits 4.
-    let o = cli(d.port, Some("wrong"), &["doctor"]);
-    assert_eq!(o.code, 4);
-    assert_eq!(o.json()["ok"], false);
+    for token in [None, Some("wrong")] {
+        let o = cli(d.port, token, &["doctor"]);
+        assert_eq!(o.code, 4);
+        assert_eq!(o.json()["ok"], false);
+        assert!(o.json()["checks"].is_array());
+    }
 
     // schema is JSON and lists the exit codes.
     let schema = ok(&["schema"]).json();

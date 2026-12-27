@@ -1018,6 +1018,8 @@ mod tests {
 
     fn base_project(repo_path: PathBuf) -> ProjectCfg {
         ProjectCfg {
+            public: false,
+            public_logs: false,
             name: "demo".into(),
             repo_path,
             remote: "origin".into(),

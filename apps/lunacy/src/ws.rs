@@ -177,7 +177,6 @@ impl Drop for WsConnectionGuard {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ClientMsg {
     Auth {
-        #[serde(default)]
         token: String,
     },
     SubscribeRun {
@@ -201,16 +200,28 @@ struct LogSub {
     last_offset: u64,
 }
 
-fn current_token(state: &ApiState) -> String {
-    state
-        .shared
-        .lock()
-        .expect("shared")
-        .config
-        .server
-        .as_ref()
-        .map(|s| s.token_value())
-        .unwrap_or_default()
+#[derive(Debug, PartialEq, Eq)]
+enum Role {
+    Operator,
+    Guest,
+}
+
+fn role(expected: &str, guests: bool, supplied: &str) -> Option<Role> {
+    if expected.is_empty() {
+        return (!guests).then_some(Role::Operator);
+    }
+    if guests && supplied.is_empty() {
+        return Some(Role::Guest);
+    }
+    api::constant_time_eq(supplied.as_bytes(), expected.as_bytes()).then_some(Role::Operator)
+}
+
+fn current_role(state: &ApiState, supplied: &str) -> Option<Role> {
+    let shared = state.shared.lock().expect("shared");
+    match &shared.config.server {
+        Some(server) => role(&server.token_value(), server.guest_mode, supplied),
+        None => None,
+    }
 }
 
 fn lookup_run_live_or_disk(state: &ApiState, id: &str) -> Option<Run> {
@@ -377,12 +388,11 @@ pub async fn ws_handler(
 ) -> Response {
     let (token, hub) = {
         let shared = state.shared.lock().expect("shared");
-        let token = shared
-            .config
-            .server
-            .as_ref()
-            .map(|s| s.token_value())
-            .unwrap_or_default();
+        let server = shared.config.server.as_ref();
+        let token = server.map(|s| s.token_value()).unwrap_or_default();
+        if server.is_none() || (token.is_empty() && server.is_some_and(|s| s.guest_mode)) {
+            return api::error_response(401, "missing or invalid token");
+        }
         (token, shared.ws.clone())
     };
 
@@ -453,7 +463,6 @@ async fn reject_unauth(sink: &mut futures_util::stream::SplitSink<WebSocket, Mes
 async fn wait_for_first_frame_auth(
     sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     stream: &mut futures_util::stream::SplitStream<WebSocket>,
-    state: &ApiState,
 ) -> Option<String> {
     let deadline = tokio::time::Instant::now() + AUTH_TIMEOUT;
     loop {
@@ -471,14 +480,7 @@ async fn wait_for_first_frame_auth(
             Ok(Some(Ok(Message::Pong(_)))) => {}
             Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str::<ClientMsg>(&text) {
                 Ok(ClientMsg::Auth { token: supplied }) => {
-                    let expected = current_token(state);
-                    if expected.is_empty()
-                        || api::constant_time_eq(supplied.as_bytes(), expected.as_bytes())
-                    {
-                        return Some(supplied);
-                    }
-                    reject_unauth(sink).await;
-                    return None;
+                    return Some(supplied);
                 }
                 _ => {
                     reject_unauth(sink).await;
@@ -500,6 +502,157 @@ async fn wait_for_first_frame_auth(
     }
 }
 
+// Guests never receive the operator broadcast stream, even when a receiver lags.
+#[allow(clippy::too_many_lines)]
+async fn guest_socket(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    stream: &mut futures_util::stream::SplitStream<WebSocket>,
+    state: Arc<ApiState>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), ()> {
+    send_json(
+        sink,
+        &json!({"type":"auth_ok", "version":VERSION, "guest":true}),
+    )
+    .await?;
+    let mut projects = None;
+    let mut run_id: Option<String> = None;
+    let mut previous_run = None;
+    let mut log: Option<LogSub> = None;
+    let mut refresh = tokio::time::interval(Duration::from_secs(1));
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ping = tokio::time::interval(PING_INTERVAL);
+    ping.tick().await;
+    loop {
+        let (check_projects, check_run, check_log) = tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            _ = refresh.tick() => (true, true, true),
+            _ = ping.tick() => {
+                send_msg(sink, Message::Ping(Bytes::new())).await?;
+                continue;
+            }
+            incoming = stream.next() => match incoming {
+                Some(Ok(Message::Text(text))) => match serde_json::from_str::<ClientMsg>(&text) {
+                    Ok(ClientMsg::SubscribeRun { run_id: id }) => {
+                        run_id = Some(id);
+                        previous_run = None;
+                        (false, true, false)
+                    }
+                    Ok(ClientMsg::SubscribeLog { run_id, step, tail }) => {
+                        log = Some(LogSub { run_id, step, tail, last_offset: u64::MAX });
+                        (false, false, true)
+                    }
+                    Ok(ClientMsg::UnsubscribeRun) => { run_id = None; continue; }
+                    Ok(ClientMsg::UnsubscribeLog) => { log = None; continue; }
+                    Ok(ClientMsg::Ping) => { send_json(sink, &json!({"type":"pong"})).await?; continue; }
+                    Ok(ClientMsg::Auth { .. }) => { reject_unauth(sink).await; return Ok(()); }
+                    Err(_) => continue,
+                },
+                Some(Ok(Message::Ping(payload))) => { send_msg(sink, Message::Pong(payload)).await?; continue; }
+                Some(Ok(Message::Pong(_) | Message::Binary(_))) => continue,
+                _ => break,
+            }
+        };
+        if !api::guest_enabled(&state) {
+            reject_unauth(sink).await;
+            return Ok(());
+        }
+        if check_projects {
+            let shared = state.clone();
+            let next = tokio::task::spawn_blocking(move || api::guest_projects(&shared))
+                .await
+                .map_err(|_| ())?;
+            if projects.as_ref() != Some(&next) {
+                if !api::guest_enabled(&state)
+                    || next.as_array().is_none_or(|ps| {
+                        ps.iter().any(|p| {
+                            !api::guest_visible(&state, p["name"].as_str().unwrap_or_default())
+                                || (p["public_logs"] == true
+                                    && !api::guest_logs_allowed(
+                                        &state,
+                                        p["name"].as_str().unwrap_or_default(),
+                                    ))
+                        })
+                    })
+                {
+                    break;
+                }
+                let kind = if projects.is_none() {
+                    "snapshot"
+                } else {
+                    "projects_updated"
+                };
+                send_json(
+                    sink,
+                    &json!({"type":kind,"version":VERSION,"projects":next}),
+                )
+                .await?;
+                projects = Some(next);
+            }
+        }
+        if let Some(id) = run_id.as_ref().filter(|_| check_run) {
+            let shared = state.clone();
+            let key = id.clone();
+            let run = tokio::task::spawn_blocking(move || api::guest_run(&shared, &key))
+                .await
+                .map_err(|_| ())?;
+            if let Some(run) = run.filter(|r| api::guest_visible(&state, &r.project)) {
+                let next = api::guest_run_json(&run);
+                if previous_run.as_ref() != Some(&next) {
+                    send_json(sink, &json!({"type":"run_updated","run":next})).await?;
+                    previous_run = Some(next);
+                }
+            } else {
+                send_json(sink, &json!({"type":"run_not_found","run_id":id})).await?;
+                run_id = None;
+            }
+        }
+        if let Some(sub) = log.as_mut().filter(|_| check_log) {
+            let shared = state.clone();
+            let id = sub.run_id.clone();
+            let (step, tail, last) = (sub.step, sub.tail, sub.last_offset);
+            let snapshot = tokio::task::spawn_blocking(move || {
+                let run = api::guest_run(&shared, &id)?;
+                let path = api::guest_log_path(&shared, &run, step)?;
+                if path.metadata().map_or(0, |m| m.len()) == last {
+                    return Some(None);
+                }
+                let (text, offset) = read_log_snapshot_from_path(&path, tail);
+                Some(Some((run.project, text, offset)))
+            })
+            .await
+            .map_err(|_| ())?;
+            let (text, offset) = match snapshot {
+                Some(None) => continue,
+                Some(Some((project, text, offset)))
+                    if api::guest_enabled(&state) && api::guest_logs_allowed(&state, &project) =>
+                {
+                    (text, offset)
+                }
+                _ => {
+                    send_json(sink, &json!({"type":"run_not_found","run_id":sub.run_id})).await?;
+                    log = None;
+                    continue;
+                }
+            };
+            sub.last_offset = offset;
+            if let Some(delta) = offset
+                .checked_sub(last)
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                if let Some(chunk) = text.len().checked_sub(delta).and_then(|i| text.get(i..)) {
+                    send_json(sink, &json!({"type":"log_chunk","run_id":sub.run_id,"step":step,"chunk":chunk,"offset":offset})).await?;
+                    continue;
+                }
+            }
+            send_json(sink, &json!({"type":"log_snapshot","run_id":sub.run_id,"step":step,"tail":tail,"text":text,"offset":offset})).await?;
+        }
+    }
+    close_sink(sink).await;
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_socket(
     socket: WebSocket,
@@ -510,13 +663,27 @@ async fn handle_socket(
 ) {
     let (mut sink, mut stream) = socket.split();
 
+    let already_open = already_authed.is_some();
     let mut authed_token = match already_authed {
         Some(t) => t,
-        None => match wait_for_first_frame_auth(&mut sink, &mut stream, &state).await {
+        None => match wait_for_first_frame_auth(&mut sink, &mut stream).await {
             Some(t) => t,
             None => return,
         },
     };
+
+    match current_role(&state, &authed_token) {
+        Some(Role::Guest) if already_open => return reject_unauth(&mut sink).await,
+        Some(Role::Guest) => {
+            let _ = guest_socket(&mut sink, &mut stream, state, hub.subscribe_shutdown()).await;
+            return;
+        }
+        Some(Role::Operator) if !already_open && authed_token.is_empty() => {
+            return reject_unauth(&mut sink).await
+        }
+        Some(Role::Operator) => (),
+        None => return reject_unauth(&mut sink).await,
+    }
 
     // Subscribe before building the snapshot so concurrent updates are never missed.
     let mut broadcast_rx = hub.subscribe();
@@ -530,6 +697,9 @@ async fn handle_socket(
     }
 
     let projects = projects_json_async(&state).await;
+    if current_role(&state, &authed_token) != Some(Role::Operator) {
+        return reject_unauth(&mut sink).await;
+    }
     if send_json(
         &mut sink,
         &json!({
@@ -563,6 +733,7 @@ async fn handle_socket(
                 }
             }
             incoming = stream.next() => {
+                if current_role(&state, &authed_token) != Some(Role::Operator) { return reject_unauth(&mut sink).await; }
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         let Ok(cmd) = serde_json::from_str::<ClientMsg>(&text) else {
@@ -571,10 +742,7 @@ async fn handle_socket(
                         };
                         match cmd {
                             ClientMsg::Auth { token: supplied } => {
-                                let expected = current_token(&state);
-                                if expected.is_empty()
-                                    || api::constant_time_eq(supplied.as_bytes(), expected.as_bytes())
-                                {
+                                if current_role(&state, &supplied) == Some(Role::Operator) {
                                     authed_token = supplied;
                                     if send_json(&mut sink, &json!({ "type": "auth_ok", "version": VERSION })).await.is_err() {
                                         break;
@@ -596,7 +764,9 @@ async fn handle_socket(
                                     continue;
                                 }
                                 sub_run_id = Some(run_id.clone());
-                                match lookup_run_live_or_disk_async(&state, run_id.clone()).await {
+                                let found = lookup_run_live_or_disk_async(&state, run_id.clone()).await;
+                                if current_role(&state, &authed_token) != Some(Role::Operator) { return reject_unauth(&mut sink).await; }
+                                match found {
                                     Some(run) => {
                                         if send_json(&mut sink, &json!({
                                             "type": "run_updated",
@@ -634,6 +804,7 @@ async fn handle_socket(
                                     continue;
                                 }
                                 let (text, offset) = read_log_snapshot_async(&state, run_id.clone(), step, tail).await;
+                                if current_role(&state, &authed_token) != Some(Role::Operator) { return reject_unauth(&mut sink).await; }
                                 sub_log = Some(LogSub {
                                     run_id: run_id.clone(),
                                     step,
@@ -673,9 +844,11 @@ async fn handle_socket(
                 }
             }
             ev = broadcast_rx.recv() => {
+                if current_role(&state, &authed_token) != Some(Role::Operator) { return reject_unauth(&mut sink).await; }
                 match ev {
                     Ok(WsBroadcast::ProjectsUpdated) => {
                         let projects = projects_json_async(&state).await;
+                        if current_role(&state, &authed_token) != Some(Role::Operator) { return reject_unauth(&mut sink).await; }
                         if send_json(&mut sink, &json!({
                             "type": "projects_updated",
                             "projects": projects,
@@ -731,13 +904,6 @@ async fn handle_socket(
                         }
                     }
                     Ok(WsBroadcast::ConfigUpdated) => {
-                        let expected = current_token(&state);
-                        if !expected.is_empty()
-                            && !api::constant_time_eq(authed_token.as_bytes(), expected.as_bytes())
-                        {
-                            reject_unauth(&mut sink).await;
-                            break;
-                        }
                         if send_json(&mut sink, &json!({ "type": "config_updated" })).await.is_err() {
                             break;
                         }
@@ -763,15 +929,9 @@ async fn handle_socket(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        let expected = current_token(&state);
-                        if !expected.is_empty()
-                            && !api::constant_time_eq(authed_token.as_bytes(), expected.as_bytes())
-                        {
-                            reject_unauth(&mut sink).await;
-                            break;
-                        }
                         log::debug!("ws client lagged by {skipped} messages; resyncing");
                         let projects = projects_json_async(&state).await;
+                        if current_role(&state, &authed_token) != Some(Role::Operator) { return reject_unauth(&mut sink).await; }
                         if send_json(&mut sink, &json!({
                             "type": "projects_updated",
                             "projects": projects,
@@ -780,6 +940,7 @@ async fn handle_socket(
                         }
                         if let Some(ref id) = sub_run_id {
                             if let Some(run) = lookup_run_live_or_disk_async(&state, id.clone()).await {
+                                if current_role(&state, &authed_token) != Some(Role::Operator) { return reject_unauth(&mut sink).await; }
                                 if send_json(&mut sink, &json!({
                                     "type": "run_updated",
                                     "run": api::run_json(&run),
@@ -796,6 +957,7 @@ async fn handle_socket(
                                 sub.tail,
                             )
                             .await;
+                            if current_role(&state, &authed_token) != Some(Role::Operator) { return reject_unauth(&mut sink).await; }
                             sub.last_offset = offset;
                             if send_json(&mut sink, &json!({
                                 "type": "log_snapshot",
@@ -819,6 +981,17 @@ async fn handle_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_roles_fail_closed() {
+        assert_eq!(role("", false, ""), Some(Role::Operator));
+        assert_eq!(role("", true, ""), None);
+        assert_eq!(role("", true, "secret"), None);
+        assert_eq!(role("secret", false, ""), None);
+        assert_eq!(role("secret", true, ""), Some(Role::Guest));
+        assert_eq!(role("secret", true, "wrong"), None);
+        assert_eq!(role("secret", true, "secret"), Some(Role::Operator));
+    }
 
     #[test]
     fn read_log_snapshot_exact_offset_and_full_cap() {

@@ -55,6 +55,8 @@ pub enum ClientMsg {
 pub enum ServerMsg {
     AuthOk {
         #[serde(default)]
+        guest: bool,
+        #[serde(default)]
         version: String,
     },
     AuthError {
@@ -744,7 +746,11 @@ mod tests {
     fn server_messages_deserialize_all_variants_and_unknown() {
         let auth_ok: ServerMsg =
             serde_json::from_str(r#"{"type":"auth_ok","version":"0.2.0"}"#).unwrap();
-        assert!(matches!(auth_ok, ServerMsg::AuthOk { version } if version == "0.2.0"));
+        assert!(
+            matches!(auth_ok, ServerMsg::AuthOk { version, guest:false } if version == "0.2.0")
+        );
+        let guest: ServerMsg = serde_json::from_str(r#"{"type":"auth_ok","guest":true}"#).unwrap();
+        assert!(matches!(guest, ServerMsg::AuthOk { guest: true, .. }));
 
         let auth_err: ServerMsg =
             serde_json::from_str(r#"{"type":"auth_error","error":"unauthorized"}"#).unwrap();

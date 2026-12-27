@@ -435,6 +435,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn editing_config_preserves_guest_policy() {
+        let input = serde_json::json!({
+            "server": {"guest_mode": true},
+            "project": [{"name": "public", "public": true, "public_logs": false}]
+        });
+        let mut cfg: Config = serde_json::from_value(input).unwrap();
+        cfg.general.poll_interval = 30;
+        let saved = serde_json::to_value(cfg).unwrap();
+        assert_eq!(saved["server"]["guest_mode"], true);
+        assert_eq!(saved["project"][0]["public"], true);
+        assert_eq!(saved["project"][0]["public_logs"], false);
+    }
+
+    #[test]
     fn unknown_keys_survive_a_round_trip() {
         let json = serde_json::json!({
             "general": {"poll_interval": 60, "log_level": "debug"},

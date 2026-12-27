@@ -154,6 +154,8 @@ fn shell_step(name: &str, run: &str) -> StepCfg {
 fn project(root: &std::path::Path) -> ProjectCfg {
     ProjectCfg {
         name: "demo".into(),
+        public: false,
+        public_logs: false,
         repo_path: root.join("repo"),
         remote: "origin".into(),
         branch: "master".into(),
@@ -200,6 +202,7 @@ fn start(token: &str) -> Server {
     cfg.server = Some(lunacy::config::ServerCfg {
         listen: "127.0.0.1:0".into(),
         token: token.into(),
+        guest_mode: false,
         token_file: None,
         web_root: None,
         public_url: None,
@@ -287,6 +290,259 @@ fn no_token_means_open_access() {
     let s = start("");
     let r = request(s.port, "GET", "/api/projects", None, None);
     assert_eq!(r.status, 200, "{}", r.body);
+}
+
+#[test]
+fn guest_access_defaults_and_missing_token_fail_closed() {
+    let s = start("");
+    let get = |path| request(s.port, "GET", path, None, None);
+    assert_eq!(
+        json(&get("/api/access").body),
+        serde_json::json!({"guest":false})
+    );
+    assert_eq!(get("/api/config").status, 200);
+    {
+        let mut shared = s.shared.lock().unwrap();
+        let cfg = &mut shared.config;
+        let mut legacy = serde_json::to_value(&*cfg).unwrap();
+        legacy["server"]
+            .as_object_mut()
+            .unwrap()
+            .remove("guest_mode");
+        for key in ["public", "public_logs"] {
+            legacy["project"][0].as_object_mut().unwrap().remove(key);
+        }
+        let legacy: Config = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.server.unwrap().guest_mode);
+        assert!(!legacy.projects[0].public && !legacy.projects[0].public_logs);
+        cfg.server.as_mut().unwrap().guest_mode = true;
+        assert!(cfg.validate().is_err());
+    }
+    assert!(matches!(get("/api/config").status, 401 | 403));
+    s.shared.lock().unwrap().config.server = None;
+    assert_eq!(get("/api/config").status, 403);
+    assert!(ws_connect(s.port, None).is_err());
+    let protected = start("operator");
+    assert_eq!(
+        request(protected.port, "GET", "/api/access", None, None).status,
+        401
+    );
+}
+
+fn guest_server() -> (Server, lunacy::model::Run, lunacy::model::Run) {
+    use lunacy::model::*;
+    let s = start("operator");
+    let seed = |name: &str, output: &str| {
+        let mut run = Run::new(
+            name,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sensitive subject".into(),
+            Trigger::Manual,
+            vec![Step {
+                phase: Phase::Ci,
+                name: "sensitive command".into(),
+                status: StepStatus::Running,
+                duration_ms: Some(10),
+                exit_code: Some(42),
+                kind: StepKind::Shell,
+                substeps: vec![],
+            }],
+        );
+        run.trigger_reason = Some("sensitive actor".into());
+        persist_run(&s.state_dir, &run).unwrap();
+        let path = run_log_path(&s.state_dir, name, &run.id, 0);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, output).unwrap();
+        run
+    };
+    let public = seed("demo", "historical output\n");
+    let private = seed("hidden", "sensitive output\n");
+    {
+        let mut shared = s.shared.lock().unwrap();
+        shared.config.server.as_mut().unwrap().guest_mode = true;
+        shared.config.projects[0].public = true;
+        let mut hidden = project(&s.root);
+        hidden.name = "hidden".into();
+        shared
+            .projects
+            .push(ProjectState::new_public(&hidden, &s.state_dir));
+        shared.config.projects.push(hidden);
+        shared.projects[0].last_run = Some(public.clone());
+    }
+    (s, public, private)
+}
+
+fn only_keys(value: &serde_json::Value, allowed: &[&str]) {
+    for key in value.as_object().unwrap().keys() {
+        assert!(allowed.contains(&key.as_str()), "unexpected {key}: {value}");
+    }
+}
+
+fn assert_guest_run(run: &serde_json::Value, id: &str) {
+    only_keys(
+        run,
+        &[
+            "id",
+            "project",
+            "status",
+            "started_at",
+            "finished_at",
+            "steps",
+        ],
+    );
+    assert_eq!(run["id"], id);
+    assert_eq!(run["project"], "demo");
+    assert!(run["started_at"].is_number());
+    assert!(run["status"].is_string());
+    assert!(!run.to_string().contains("sensitive"));
+    let step = &run["steps"][0];
+    only_keys(
+        step,
+        &[
+            "name",
+            "phase",
+            "status",
+            "duration_ms",
+            "started_at",
+            "finished_at",
+        ],
+    );
+    assert!(step["name"].is_string());
+    assert_eq!(step["status"], "running");
+}
+
+#[test]
+fn guest_http_allowlist_redaction_and_log_revocation() {
+    use serde_json::json;
+    let (s, public, private) = guest_server();
+    let get = |path: &str| request(s.port, "GET", path, None, None);
+    let operator = |path: &str| request(s.port, "GET", path, Some("operator"), None);
+    assert_eq!(json(&get("/api/access").body), json!({"guest":true}));
+    assert_eq!(json(&operator("/api/access").body), json!({"guest":false}));
+    assert_eq!(
+        request(s.port, "GET", "/api/projects", Some("wrong"), None).status,
+        401
+    );
+    assert_eq!(
+        request_with_headers(
+            s.port,
+            "GET",
+            "/api/projects",
+            None,
+            &[("Authorization", "Basic invalid")],
+            None
+        )
+        .status,
+        401
+    );
+    for path in [
+        "/api/config",
+        "/api/system",
+        "/api/deploy/checks",
+        "/api/projects/demo/workflows",
+        "/api/unknown",
+    ] {
+        assert_eq!(get(path).status, 403, "{path}");
+    }
+    for path in ["/api/config", "/api/system", "/api/projects/hidden"] {
+        assert_eq!(operator(path).status, 200, "{path}");
+    }
+    for path in [
+        "/api/projects/demo/trigger",
+        "/api/projects/demo/deploy",
+        "/api/projects/demo/cancel",
+        "/api/projects/demo/cache/clear",
+        "/api/discord/test",
+        "/api/cache/clear",
+        &format!("/api/runs/{}/retry", public.id),
+        &format!("/api/runs/{}/cancel", public.id),
+        &format!("/api/runs/{}/deploy", public.id),
+    ] {
+        assert_eq!(
+            request(s.port, "POST", path, None, Some("{}")).status,
+            403,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        request(s.port, "PUT", "/api/config", None, Some("invalid")).status,
+        403
+    );
+    assert_eq!(
+        request(
+            s.port,
+            "PUT",
+            "/api/config",
+            Some("operator"),
+            Some("invalid")
+        )
+        .status,
+        400
+    );
+    let detail = json(&get("/api/projects/demo").body);
+    only_keys(
+        &detail,
+        &[
+            "name",
+            "enabled",
+            "running",
+            "current_run",
+            "active_runs",
+            "last_run",
+            "public_logs",
+        ],
+    );
+    assert_eq!(detail["name"], "demo");
+    assert_eq!(detail["public_logs"], false);
+    assert_guest_run(&detail["last_run"], &public.id);
+    assert_eq!(json(&get("/api/projects").body), json!([detail]));
+    let run_path = format!("/api/runs/{}", public.id);
+    let run = json(&get(&run_path).body);
+    assert_guest_run(&run, &public.id);
+    assert_eq!(json(&get("/api/projects/demo/runs").body), json!([run]));
+    assert!(operator(&run_path).body.contains("sensitive"));
+    let mut live = public.clone();
+    live.id = "demo-999999-abcdef0".into();
+    {
+        let mut shared = s.shared.lock().unwrap();
+        shared.projects[0].running = true;
+        shared.projects[0].current_run = Some(live.clone());
+    }
+    assert_guest_run(
+        &json(&get(&format!("/api/runs/{}", live.id)).body),
+        &live.id,
+    );
+    let active = json(&get("/api/projects/demo").body);
+    assert_guest_run(&active["current_run"], &live.id);
+    assert_guest_run(&active["active_runs"][0], &live.id);
+    let log = format!("{run_path}/steps/0/log");
+    let not_found = |path: &str| {
+        let r = get(path);
+        assert_eq!(r.status, 404, "{path}: {}", r.body);
+        r.body
+    };
+    for suffix in ["", "/runs"] {
+        assert_eq!(
+            not_found(&format!("/api/projects/hidden{suffix}")),
+            not_found(&format!("/api/projects/unknown{suffix}"))
+        );
+    }
+    for suffix in ["", "/steps/0/log"] {
+        assert_eq!(
+            not_found(&format!("/api/runs/{}{suffix}", private.id)),
+            not_found(&format!("/api/runs/unknown{suffix}"))
+        );
+    }
+    let denied = not_found("/api/runs/unknown/steps/0/log");
+    assert_eq!(not_found(&log), denied);
+    assert_eq!(operator(&log).body, "historical output\n");
+    s.shared.lock().unwrap().config.projects[0].public_logs = true;
+    assert_eq!(get(&log).body, "historical output\n");
+    assert_eq!(not_found(&format!("{run_path}/steps/9/log")), denied);
+    s.shared.lock().unwrap().config.projects[0].public = false;
+    assert_eq!(not_found(&log), denied);
+    assert_eq!(not_found(&run_path), not_found("/api/runs/unknown"));
+    assert_eq!(json(&get("/api/projects").body), json!([]));
 }
 
 #[test]
@@ -2034,6 +2290,155 @@ fn webhook_standalone_secret_ping_case_insensitive_poll_mode_and_system_stats() 
     assert_eq!(v["queued"], false);
     assert_eq!(v["reason"], "poll-only mode");
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn websocket_guest_filters_events_and_rechecks_live_permissions() {
+    use serde_json::json;
+    let (s, mut public, private) = guest_server();
+    let auth = |token: &str| {
+        let mut ws = ws_connect(s.port, None).unwrap();
+        ws.send(tungstenite::Message::Text(
+            json!({"type":"auth","token":token}).to_string().into(),
+        ))
+        .unwrap();
+        ws
+    };
+    assert_eq!(ws_read_json(&mut auth("wrong"))["type"], "auth_error");
+    let mut admin = auth("operator");
+    assert_eq!(ws_read_json(&mut admin)["type"], "auth_ok");
+    assert_eq!(
+        ws_read_json(&mut admin)["projects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let mut ws = auth("");
+    let ok = ws_read_json(&mut ws);
+    assert_eq!(ok["type"], "auth_ok");
+    assert_eq!(ok["guest"], true);
+    let snapshot = ws_read_json(&mut ws);
+    only_keys(&snapshot, &["type", "version", "projects"]);
+    assert_eq!(snapshot["type"], "snapshot");
+    assert_eq!(
+        snapshot["projects"],
+        json(&request(s.port, "GET", "/api/projects", None, None).body)
+    );
+    let subscribe =
+        |ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+         kind: &str,
+         id: &str| {
+            let mut frame = json!({"type":kind,"run_id":id});
+            if kind == "subscribe_log" {
+                frame["step"] = json!(0);
+            }
+            ws.send(tungstenite::Message::Text(frame.to_string().into()))
+                .unwrap();
+            ws_read_json(ws)
+        };
+    for kind in ["subscribe_run", "subscribe_log"] {
+        let denied = |msg: &mut serde_json::Value| {
+            msg.as_object_mut().unwrap().remove("run_id");
+            assert!(
+                matches!(
+                    msg["type"].as_str(),
+                    Some("run_not_found" | "log_snapshot" | "log_not_found")
+                ),
+                "{msg}"
+            );
+            assert!(!msg.to_string().contains("sensitive"));
+            if msg["type"] == "log_snapshot" {
+                assert_eq!(msg["text"], "");
+                assert_eq!(msg["offset"], 0);
+            }
+        };
+        let mut unknown = subscribe(&mut ws, kind, "unknown");
+        denied(&mut unknown);
+        let mut hidden = subscribe(&mut ws, kind, &private.id);
+        denied(&mut hidden);
+        assert_eq!(hidden, unknown);
+        if kind == "subscribe_log" {
+            let mut disabled = subscribe(&mut ws, kind, &public.id);
+            denied(&mut disabled);
+            assert_eq!(disabled, unknown);
+        }
+    }
+    let initial = subscribe(&mut ws, "subscribe_run", &public.id);
+    assert_eq!(initial["type"], "run_updated");
+    assert_guest_run(&initial["run"], &public.id);
+    let hub = s.shared.lock().unwrap().ws.clone();
+    // A guest sees only changes to its public snapshot, never operator broadcasts.
+    hub.emit_config_updated();
+    hub.emit_webhook_received(
+        "push",
+        Some("sensitive repo".into()),
+        None,
+        "queued",
+        "now",
+        true,
+    );
+    hub.emit_run_updated(&private);
+    hub.emit_log_chunk(&public.id, 0, "sensitive disabled", 50);
+    public.status = lunacy::model::RunStatus::Success;
+    lunacy::model::persist_run(&s.state_dir, &public).unwrap();
+    s.shared.lock().unwrap().projects[0].last_run = Some(public.clone());
+    hub.emit_run_updated(&public);
+    let refresh = ws_read_json(&mut ws);
+    assert_eq!(refresh["type"], "projects_updated");
+    assert_eq!(refresh["projects"][0]["last_run"]["status"], "success");
+    let update = ws_read_json(&mut ws);
+    only_keys(&update, &["type", "run"]);
+    assert_eq!(update["type"], "run_updated");
+    assert_guest_run(&update["run"], &public.id);
+    assert_eq!(update["run"]["status"], "success");
+    s.shared.lock().unwrap().config.projects[0].public_logs = true;
+    let refresh = ws_read_json(&mut ws);
+    assert_eq!(refresh["projects"][0]["public_logs"], true);
+    let log = subscribe(&mut ws, "subscribe_log", &public.id);
+    only_keys(&log, &["type", "run_id", "step", "tail", "offset", "text"]);
+    assert_eq!(log["type"], "log_snapshot");
+    assert_eq!(log["text"], "historical output\n");
+    hub.emit_log_chunk(&private.id, 0, "sensitive output", 50);
+    let path = lunacy::model::run_log_path(&s.state_dir, &public.project, &public.id, 0);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"live\n")
+        .unwrap();
+    hub.emit_log_chunk(&public.id, 0, "live\n", 23);
+    let chunk = ws_read_json(&mut ws);
+    only_keys(&chunk, &["type", "run_id", "step", "chunk", "offset"]);
+    assert_eq!(chunk["type"], "log_chunk");
+    assert_eq!(chunk["chunk"], "live\n");
+    s.shared.lock().unwrap().config.projects[0].public_logs = false;
+    std::fs::write(path, "sensitive revoked").unwrap();
+    hub.emit_log_chunk(&public.id, 0, "sensitive revoked", 50);
+    assert_eq!(ws_read_json(&mut ws)["projects"][0]["public_logs"], false);
+    assert_eq!(ws_read_json(&mut ws)["type"], "run_not_found");
+    s.shared.lock().unwrap().config.projects[0].public = false;
+    hub.emit_run_updated(&public);
+    hub.emit_projects_updated();
+    let refresh = ws_read_json(&mut ws);
+    assert_eq!(refresh["type"], "projects_updated");
+    assert_eq!(refresh["projects"], json!([]));
+    assert_eq!(ws_read_json(&mut ws)["type"], "run_not_found");
+    assert_eq!(
+        subscribe(&mut ws, "subscribe_run", &public.id)["type"],
+        "run_not_found"
+    );
+    s.shared
+        .lock()
+        .unwrap()
+        .config
+        .server
+        .as_mut()
+        .unwrap()
+        .guest_mode = false;
+    hub.emit_config_updated();
+    assert_eq!(ws_read_json(&mut ws)["type"], "auth_error");
+    assert_eq!(ws_read_json(&mut auth(""))["type"], "auth_error");
 }
 
 #[test]

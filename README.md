@@ -237,6 +237,14 @@ timeout = 900
 
 See [`config.example.toml`](config.example.toml) for a complete, heavily annotated reference including self-CI and rolling pre-release configuration.
 
+### Read-only guest access
+
+**Upgrading does not secure a tokenless server.** With guest mode off and no server token, anyone who can reach the API still has full operator access. Before exposing the server, configure a strong, nonempty `server.token_file` or `server.token` and use HTTPS.
+
+Set `guest_mode = true` under `[server]` and `public = true` in each `[[project]]` whose name, run IDs, status and timing you want to share. Leave the UI token empty and reconnect, or run `lunacy-cli --guest projects`. Check that an unauthenticated `GET /api/access` returns `{"guest":true}` before sharing the URL.
+
+Logs stay private unless you also set `public_logs = true` on that project. **Only enable this if you can guarantee all historical and future raw output is safe to publish.** Scripts, dependencies and pull requests can print credentials, paths or private data. See the [guest API contract](docs/api.md#guest-access).
+
 ### Deploy artifacts from GitHub Actions
 
 Add this project to deploy an existing GitHub build instead of running CI locally. Omit `[project.github_actions]` to keep the usual local CI, ref filters and retry behavior.

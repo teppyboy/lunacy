@@ -530,6 +530,15 @@ fn connection_chip(s: &State, k: &Kit, compact: bool) -> El {
 /// The banner under the titlebar: only shown when the daemon is not answering.
 fn banner(s: &State, k: &Kit, hair: f32, compact: bool) -> Option<El> {
     let (ink, banner_icon, title, body) = match &s.link {
+        Link::Ok if s.is_guest() => {
+            return Some(
+                row()
+                    .w_full()
+                    .px(14.0)
+                    .py(8.0)
+                    .child(widgets::caption(k, "Guest · Read-only")),
+            )
+        }
         Link::Ok | Link::Connecting => return None,
         Link::Down { why, failures } => (
             theme::status(k).failure,
@@ -1155,6 +1164,7 @@ mod tests {
 
     fn setup_runtime(setup: impl FnOnce(&mut State), w: f32, h: f32) -> Runtime<State> {
         let mut state = State::new(Conn::default());
+        state.set_access(false);
         setup(&mut state);
         let mut rt = Runtime::new(state, view, (w, h), Env::new(true, 1.0));
         for _ in 0..5 {

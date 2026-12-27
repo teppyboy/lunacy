@@ -193,18 +193,20 @@ impl Run {
         steps: Vec<Step>,
     ) -> Run {
         use std::sync::{Mutex, OnceLock};
-        static LAST_ID_SEQ: OnceLock<Mutex<(u64, u64)>> = OnceLock::new();
+        // A public run ID must not reveal how many private runs started that second.
+        static LAST_ID_SEQ: OnceLock<Mutex<(u64, BTreeMap<String, u64>)>> = OnceLock::new();
         let started_at = now_secs();
         let seq = {
-            let lock = LAST_ID_SEQ.get_or_init(|| Mutex::new((0, 0)));
+            let lock = LAST_ID_SEQ.get_or_init(Default::default);
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.0 == started_at {
-                guard.1 = guard.1.saturating_add(1);
-            } else {
+            if guard.0 != started_at {
                 guard.0 = started_at;
-                guard.1 = 0;
+                guard.1.clear();
             }
-            guard.1
+            let next = guard.1.entry(project.to_owned()).or_default();
+            let seq = *next;
+            *next = next.saturating_add(1);
+            seq
         };
         let id = if seq == 0 {
             format!("{project}-{started_at}-{}", short_sha(sha))
@@ -603,6 +605,18 @@ mod tests {
         assert!(read_last_sha(dir.path(), "x").is_none());
         write_last_sha(dir.path(), "x", "abc").unwrap();
         assert_eq!(read_last_sha(dir.path(), "x").as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn public_run_sequence_is_project_local() {
+        let make = |name| Run::new(name, "abc1234", String::new(), Trigger::Poll, vec![]);
+        let _private = make("hidden-seq");
+        let public = make("public-seq");
+        assert_eq!(
+            public.id,
+            format!("public-seq-{}-abc1234", public.started_at)
+        );
+        assert_ne!(public.id, make("public-seq").id);
     }
 
     #[test]

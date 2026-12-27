@@ -27,6 +27,12 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod guest;
+pub(crate) use guest::{
+    guest_enabled, guest_log_path, guest_logs_allowed, guest_projects, guest_run, guest_run_json,
+    guest_visible,
+};
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -224,6 +230,7 @@ fn json_response(status: u16, body: &Value) -> Response {
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut res = (code, body.to_string()).into_response();
     let headers = res.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     headers.insert(
@@ -244,6 +251,7 @@ pub fn error_response(status: u16, message: &str) -> Response {
 fn text_response(content_type: &'static str, body: String) -> Response {
     let mut res = (StatusCode::OK, body).into_response();
     let headers = res.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     res
@@ -272,11 +280,6 @@ async fn dispatch_http(State(state): State<Arc<ApiState>>, req: Request<Body>) -
     let path = req.uri().path().to_string();
     let headers = req.headers().clone();
 
-    if path == "/api/health" {
-        let body = json!({"ok": true, "version": VERSION});
-        return json_response(200, &body);
-    }
-
     let is_static_get = !path.starts_with("/api") && method == Method::GET;
     let is_webhook_post = path == "/api/github/webhook" && method == Method::POST;
 
@@ -302,8 +305,10 @@ async fn dispatch_http(State(state): State<Arc<ApiState>>, req: Request<Body>) -
             return error_response(401, "invalid signature");
         }
     } else if !is_static_get {
-        if let Err((status, message)) = authorize(&state, &headers) {
-            return error_response(status, &message);
+        match authorize(&state, &headers, &path) {
+            Err((status, message)) => return error_response(status, &message),
+            Ok(true) if method != Method::GET => return error_response(403, "forbidden"),
+            _ => {}
         }
     }
 
@@ -341,18 +346,17 @@ fn handle_sync(
         return serve_static(state, &path);
     }
 
-    if path == "/api/health" {
-        let body = json!({"ok": true, "version": VERSION});
-        return json_response(200, &body);
-    }
-
     // The webhook authenticates with its own HMAC, not the bearer token.
     if path == "/api/github/webhook" && method == Method::POST {
         return handle_webhook(state, headers, body_bytes);
     }
 
-    if let Err((status, message)) = authorize(state, headers) {
-        return error_response(status, &message);
+    let guest = match authorize(state, headers, &path) {
+        Ok(guest) => guest,
+        Err((status, message)) => return error_response(status, &message),
+    };
+    if !guest && path == "/api/health" {
+        return json_response(200, &json!({"ok": true, "version": VERSION}));
     }
 
     let segments_owned: Vec<String> = path
@@ -364,9 +368,18 @@ fn handle_sync(
         .iter()
         .any(|s| !s.is_empty() && !is_valid_segment(s))
     {
+        if guest {
+            return error_response(404, "not found");
+        }
         return error_response(400, "invalid path segment");
     }
     let segments: Vec<&str> = segments_owned.iter().map(String::as_str).collect();
+    if method == Method::GET && segments == ["api", "access"] {
+        return json_response(200, &json!({"guest": guest}));
+    }
+    if guest {
+        return guest::handle(state, method, &segments, &params);
+    }
     let body_str = String::from_utf8_lossy(body_bytes);
 
     match (method, segments.as_slice()) {
@@ -440,29 +453,32 @@ fn handle_sync(
     }
 }
 
-fn authorize(state: &Arc<ApiState>, headers: &HeaderMap) -> Result<(), (u16, String)> {
-    let token = state
-        .shared
-        .lock()
-        .expect("shared")
-        .config
-        .server
-        .as_ref()
-        .map(|s| s.token_value())
-        .unwrap_or_default();
-    if token.is_empty() {
-        return Ok(());
+/// Returns true only for an anonymous guest. Preserve the legacy public health probe outside guest mode.
+fn authorize(state: &ApiState, headers: &HeaderMap, path: &str) -> Result<bool, (u16, String)> {
+    let shared = state.shared.lock().expect("shared");
+    let Some(server) = &shared.config.server else {
+        return Err((403, "forbidden".into()));
+    };
+    let token = server.token_value();
+    if !server.guest_mode && (token.is_empty() || path == "/api/health") {
+        return Ok(false);
     }
-    let header = headers
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let supplied = header.strip_prefix("Bearer ").unwrap_or("");
-    if constant_time_eq(supplied.as_bytes(), token.as_bytes()) {
-        Ok(())
-    } else {
-        Err((401, "missing or invalid token".into()))
+    if !token.is_empty() {
+        if server.guest_mode && !headers.contains_key(AUTHORIZATION) {
+            return Ok(true);
+        }
+        let mut values = headers.get_all(AUTHORIZATION).iter();
+        let supplied = values
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        if values.next().is_none()
+            && supplied.is_some_and(|v| constant_time_eq(v.as_bytes(), token.as_bytes()))
+        {
+            return Ok(false);
+        }
     }
+    Err((401, "missing or invalid token".into()))
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -610,13 +626,17 @@ fn handle_step_log(
         return error_response(404, "step index out of range");
     }
     let path = model::run_log_path(&state_dir, &run.project, &run.id, index);
+    read_log(&path, params)
+}
+
+fn read_log(path: &Path, params: &BTreeMap<String, String>) -> Response {
     if !path.is_file() {
         return text_response("text/plain; charset=utf-8", String::new());
     }
     let tail = params.get("tail").and_then(|v| v.parse::<usize>().ok());
     let body = match tail {
-        Some(n) => model::tail_lines(&path, n).unwrap_or_default(),
-        None => std::fs::read_to_string(&path).unwrap_or_default(),
+        Some(n) => model::tail_lines(path, n).unwrap_or_default(),
+        None => std::fs::read_to_string(path).unwrap_or_default(),
     };
     text_response("text/plain; charset=utf-8", body)
 }
@@ -2852,6 +2872,7 @@ mod tests {
 
         let cfg = Config {
             server: Some(crate::config::ServerCfg {
+                guest_mode: false,
                 listen: addr.to_string(),
                 token: String::new(),
                 token_file: None,

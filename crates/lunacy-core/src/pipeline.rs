@@ -1881,6 +1881,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.general.state_dir = Some(state_dir.clone());
         let project = ProjectCfg {
+            public: false,
+            public_logs: false,
             name: "My App".into(),
             repo_path: repo.clone(),
             remote: "origin".into(),

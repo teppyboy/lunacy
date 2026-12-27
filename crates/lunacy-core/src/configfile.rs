@@ -235,6 +235,7 @@ timeout = 60
         let mut cfg = Config::load(&crate::example_config_path()).expect("example");
         cfg.general.poll_interval = 60;
         cfg.server = Some(crate::config::ServerCfg {
+            guest_mode: true,
             listen: "127.0.0.1:9999".into(),
             token: "t".into(),
             token_file: None,

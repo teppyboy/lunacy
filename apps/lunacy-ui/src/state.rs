@@ -709,6 +709,10 @@ pub type Outcome = Result<Answer, Failure>;
 /// The request layer: fire a `Call`, drain the answers later. Never blocks the UI thread.
 pub struct Bus {
     #[cfg(not(target_arch = "wasm32"))]
+    access: Latest<crate::net::Reply>,
+    #[cfg(target_arch = "wasm32")]
+    access_id: Option<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
     latest: [Latest<(Call, Outcome)>; SLOTS],
     #[cfg(target_arch = "wasm32")]
     handle: Option<rune::AppHandle<State>>,
@@ -723,6 +727,10 @@ pub struct Bus {
 impl Default for Bus {
     fn default() -> Self {
         Bus {
+            #[cfg(not(target_arch = "wasm32"))]
+            access: Latest::default(),
+            #[cfg(target_arch = "wasm32")]
+            access_id: None,
             #[cfg(not(target_arch = "wasm32"))]
             latest: std::array::from_fn(|_| Latest::default()),
             #[cfg(target_arch = "wasm32")]
@@ -741,6 +749,7 @@ impl Bus {
     /// Native: the runtime's waker, so a landing answer runs `poll`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_waker(&self, waker: rune::Waker) {
+        self.access.set_waker(waker.clone());
         for latest in &self.latest {
             latest.set_waker(waker.clone());
         }
@@ -762,7 +771,42 @@ impl Bus {
         }
     }
 
+    fn probe_access(&mut self, base: String, token: String) {
+        let url = crate::net::join(&base, "/api/access");
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.access.is_pending() {
+            self.access
+                .request((), move |_| crate::net::request("GET", &url, &token, None));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.access_id.is_none() {
+            let Some(handle) = self.handle.clone() else {
+                return;
+            };
+            self.next += 1;
+            let id = self.next;
+            self.access_id = Some(id);
+            wasm_bindgen_futures::spawn_local(async move {
+                let reply = crate::net::request("GET", url, token, None).await;
+                handle.update_if(move |s, tx| {
+                    if s.bus.access_id != Some(id) {
+                        return false;
+                    }
+                    s.bus.access_id = None;
+                    s.access_reply(reply, tx);
+                    true
+                });
+            });
+        }
+    }
+
     pub fn cancel(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.access.cancel();
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.access_id = None;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         for latest in &self.latest {
             latest.cancel();
@@ -1148,6 +1192,8 @@ pub struct State {
     pub live: Conn,
     pub link: Link,
     pub version: String,
+    // Pending access is read-only until the server identifies this connection.
+    guest: Option<bool>,
 
     pub projects: Vec<ProjectView>,
     pub loaded: bool,
@@ -1260,6 +1306,7 @@ impl State {
             ui_token: TextEdit::new(""),
             link: Link::Connecting,
             version: String::new(),
+            guest: None,
             projects: Vec::new(),
             loaded: false,
             projects_error: None,
@@ -1509,7 +1556,6 @@ impl State {
     /// Adopts the Connection fields' URL and token, persists them locally, and reconnects.
     pub fn reconnect(&mut self, tx: &mut Tx) {
         // The Connection fields edit `ui_*`; take what the user typed.
-        let prev_server = self.live.server.clone();
         let raw = conn_from_fields(&self.ui_server.text, &self.ui_token.text);
         // Persist the raw normalized server ("" clears a saved override back to default).
         #[cfg(not(target_arch = "wasm32"))]
@@ -1532,19 +1578,27 @@ impl State {
         if self.ui_server.text.trim().is_empty() {
             self.ui_server = TextEdit::new(effective_server);
         }
-        self.reset_and_connect(prev_server, tx);
+        self.reset_and_connect(tx);
     }
 
     /// Re-reads and reconnects using the active connection without overwriting saved preferences.
     pub fn refresh_connection(&mut self, tx: &mut Tx) {
-        let prev_server = self.live.server.clone();
         self.live.server = self.server();
-        self.reset_and_connect(prev_server, tx);
+        self.reset_and_connect(tx);
     }
 
-    fn reset_and_connect(&mut self, prev_server: String, tx: &mut Tx) {
-        self.link = Link::Connecting;
-        self.demo = false;
+    fn clear_session(&mut self) {
+        self.guest = None;
+        if matches!(self.view, View::Project { .. }) {
+            self.view = View::Projects;
+        }
+        self.version.clear();
+        self.toasts.clear();
+        self.triggering = None;
+        self.runs_loading = false;
+        self.deploy_checks_loading = false;
+        self.force = false;
+        self.asked_system = false;
         self.loaded = false;
         self.projects_error = None;
         self.run_error = None;
@@ -1556,25 +1610,29 @@ impl State {
         self.retrying = None;
         self.clearing_cache = false;
         self.testing_discord = false;
-        if self.live.server != prev_server {
-            self.projects.clear();
-            self.runs.clear();
-            self.runs_for = None;
-            self.run = None;
-            self.open_step = None;
-            self.logs.clear();
-            self.expanded_substeps.clear();
-            self.substep_toggled.clear();
-            self.shell_log_collapsed = false;
-            self.system = None;
-            self.deploy_checks = None;
-        }
+        self.projects.clear();
+        self.runs.clear();
+        self.runs_for = None;
+        self.run = None;
+        self.open_step = None;
+        self.logs.clear();
+        self.expanded_substeps.clear();
+        self.substep_toggled.clear();
+        self.shell_log_collapsed = false;
+        self.system = None;
+        self.deploy_checks = None;
         self.editor = Editor {
             page: self.editor.page,
             text: HashMap::new(),
             ..Editor::default()
         };
         self.bus.cancel();
+    }
+
+    fn reset_and_connect(&mut self, tx: &mut Tx) {
+        self.link = Link::Connecting;
+        self.demo = false;
+        self.clear_session();
         self.ws.disconnect();
         self.ws_connected = false;
         self.ws_connecting = false;
@@ -1589,18 +1647,7 @@ impl State {
         self.next_run = 0.0;
         self.next_log = 0.0;
         self.next_system = 0.0;
-        self.asked_system = true;
         self.start_ws();
-        self.request_config();
-        self.request_system();
-        if matches!(
-            self.view,
-            View::Settings {
-                page: SettingsPage::Deploy
-            }
-        ) {
-            self.request_deploy_checks();
-        }
         self.refresh(tx);
     }
 
@@ -1621,6 +1668,94 @@ impl State {
     pub fn adopt(&mut self, handle: rune::AppHandle<State>) {
         self.bus.attach(handle.clone());
         self.ws.attach(handle);
+    }
+
+    pub fn is_guest(&self) -> bool {
+        !self.demo && self.guest == Some(true)
+    }
+
+    pub fn read_only(&self) -> bool {
+        !self.demo && self.guest != Some(false)
+    }
+
+    pub fn visible_page(&self, page: SettingsPage) -> SettingsPage {
+        if self.read_only() && page != SettingsPage::Appearance {
+            SettingsPage::Connection
+        } else {
+            page
+        }
+    }
+
+    pub fn logs_allowed(&self, id: &str) -> bool {
+        !self.read_only()
+            || (self.guest == Some(true)
+                && self.run.as_ref().is_some_and(|r| {
+                    r.id == id
+                        && self
+                            .projects
+                            .iter()
+                            .any(|p| p.name == r.project && p.public_logs)
+                }))
+    }
+
+    fn allowed(&self, call: &Call) -> bool {
+        if !self.read_only() {
+            return true;
+        }
+        match call {
+            Call::Projects | Call::Project(_) | Call::Runs(..) | Call::Run(_) => true,
+            Call::Log { run, .. } => self.logs_allowed(run),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn set_access(&mut self, guest: bool) {
+        if self.guest == Some(guest) {
+            return;
+        }
+        self.clear_session();
+        self.guest = Some(guest);
+        if let View::Settings { page } = self.view {
+            let page = self.visible_page(page);
+            self.editor.page = page;
+            self.view = View::Settings { page };
+            if !page.is_local() {
+                self.request_config();
+            }
+            if page == SettingsPage::Deploy {
+                self.request_deploy_checks();
+            }
+        }
+        self.next_run = 0.0;
+        self.next_runs = 0.0;
+    }
+
+    fn access_reply(&mut self, reply: crate::net::Reply, tx: &mut Tx) {
+        use crate::net::Reply;
+        if self.ws_connected || self.link == Link::Unauthorized {
+            return;
+        }
+        let guest = match reply {
+            // Older servers have no access route.
+            Reply::Err { status: 404, .. } => false,
+            Reply::Ok(ref body) => {
+                let Some(guest) = serde_json::from_str::<Value>(body)
+                    .ok()
+                    .and_then(|v| v["guest"].as_bool())
+                else {
+                    return;
+                };
+                guest
+            }
+            _ => {
+                if let Some(err) = Failure::from_reply(&reply) {
+                    self.fail(Call::Health, err, tx);
+                }
+                return;
+            }
+        };
+        self.set_access(guest);
+        self.request_projects();
     }
 
     /// Starts (or restarts) the WebSocket transport for the active `live` connection.
@@ -1678,7 +1813,7 @@ impl State {
         }
 
         let want_log = match (&want_run, self.open_step) {
-            (Some(run_id), Some(step)) => {
+            (Some(run_id), Some(step)) if self.logs_allowed(run_id) => {
                 let mode = self
                     .logs
                     .get(&(run_id.clone(), step))
@@ -1729,6 +1864,7 @@ impl State {
         match event {
             WsEvent::Opened => false,
             WsEvent::Unauthorized => {
+                self.clear_session();
                 self.ws_connected = false;
                 self.ws_connecting = false;
                 self.ws_disabled_until_reconnect = true;
@@ -1785,7 +1921,8 @@ impl State {
                 was_connected
             }
             WsEvent::Message(msg) => match msg {
-                ServerMsg::AuthOk { version } => {
+                ServerMsg::AuthOk { version, guest } => {
+                    self.set_access(guest);
                     if !version.is_empty() {
                         self.version = version;
                     }
@@ -1855,6 +1992,9 @@ impl State {
                         return false;
                     }
                     self.run = None;
+                    self.logs.clear();
+                    self.open_step = None;
+                    self.sync_ws_subscriptions();
                     self.run_error = Some("unknown run".into());
                     true
                 }
@@ -1865,6 +2005,9 @@ impl State {
                     text,
                     offset,
                 } => {
+                    if !self.logs_allowed(&run_id) {
+                        return false;
+                    }
                     let mode = if tail.is_some() {
                         LogMode::Tail
                     } else {
@@ -1901,7 +2044,7 @@ impl State {
                     chunk,
                     offset,
                 } => {
-                    if chunk.is_empty() {
+                    if !self.logs_allowed(&run_id) || chunk.is_empty() {
                         return false;
                     }
                     let active = self.run.as_ref().is_some_and(|r| r.id == run_id)
@@ -1990,6 +2133,9 @@ impl State {
 
     /// Whether an answer for `call` is still what the view wants.
     pub fn wants(&self, call: &Call) -> bool {
+        if self.link == Link::Unauthorized || !self.allowed(call) {
+            return false;
+        }
         match call {
             Call::Projects | Call::Config | Call::System | Call::DeployChecks | Call::Health => {
                 true
@@ -2022,6 +2168,9 @@ impl State {
     }
 
     fn send(&mut self, slot: Slot, call: Call) {
+        if !self.allowed(&call) {
+            return;
+        }
         let (base, token) = (self.server(), self.token());
         if base.is_empty() {
             return;
@@ -2065,6 +2214,9 @@ impl State {
     }
 
     pub fn request_log(&mut self, run: &str, index: usize, mode: LogMode) {
+        if !self.logs_allowed(run) {
+            return;
+        }
         let entry = self.logs.entry((run.to_string(), index)).or_default();
         entry.loading = true;
         entry.error = None;
@@ -2361,6 +2513,7 @@ impl State {
                 }
             }
             Failure::Unauthorized => {
+                self.clear_session();
                 let first = self.link != Link::Unauthorized;
                 self.link = Link::Unauthorized;
                 self.ws_connected = false;
@@ -2387,9 +2540,18 @@ impl State {
                 self.runs_error = Some(failure.message());
             }
             Call::Run(_) => {
+                if self.read_only() {
+                    self.run = None;
+                    self.logs.clear();
+                    self.open_step = None;
+                }
                 self.run_error = Some(failure.message());
             }
             Call::Log { run, index, .. } => {
+                if self.read_only() {
+                    self.logs.remove(&(run.clone(), index));
+                    self.open_step = None;
+                }
                 if let Some(entry) = self.logs.get_mut(&(run, index)) {
                     entry.loading = false;
                     entry.error = Some(failure.message());
@@ -2592,6 +2754,29 @@ impl State {
             })
         });
         self.projects = projects;
+        if self.is_guest() {
+            if self
+                .run
+                .as_ref()
+                .is_some_and(|r| !self.projects.iter().any(|p| p.name == r.project))
+            {
+                self.run = None;
+                self.run_error = Some("Unknown run".into());
+            }
+            if !self.run.as_ref().is_some_and(|r| self.logs_allowed(&r.id)) {
+                self.logs.clear();
+                self.open_step = None;
+                self.sync_ws_subscriptions();
+            }
+            if self
+                .runs_for
+                .as_ref()
+                .is_some_and(|name| !self.projects.iter().any(|p| &p.name == name))
+            {
+                self.runs.clear();
+                self.runs_for = None;
+            }
+        }
         if let Some(cid) = self.cancelling.as_deref() {
             let still_running = self.projects.iter().any(|p| {
                 ((p.running || !p.active_runs.is_empty()) && p.name == cid)
@@ -3046,6 +3231,11 @@ impl State {
         for (gen, ev) in self.ws.drain() {
             changed |= self.handle_ws_event(gen, ev, tx);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(reply) = self.bus.access.take() {
+            self.access_reply(reply, tx);
+            changed = true;
+        }
         for (call, result) in self.bus.drain() {
             if self.wants(&call) {
                 changed |= self.answer(call, result, tx);
@@ -3103,7 +3293,7 @@ impl State {
         self.ready = true;
 
         // The daemon version & webhook status are fetched once on startup.
-        if !self.asked_system {
+        if !self.read_only() && !self.asked_system {
             self.asked_system = true;
             self.request_system();
         }
@@ -3140,7 +3330,7 @@ impl State {
         } else if has_server && http_fallback && self.link != Link::Unauthorized {
             if self.clock >= self.next_projects {
                 self.next_projects = self.clock + PROJECTS_EVERY;
-                self.request_projects();
+                self.bus.probe_access(self.server(), self.token());
             }
 
             let running = match (&self.view, &self.run) {
@@ -3301,6 +3491,7 @@ impl State {
     }
 
     pub fn open_settings(&mut self, page: SettingsPage, tx: &mut Tx) {
+        let page = self.visible_page(page);
         self.view = View::Settings { page };
         self.drawer_open = false;
         self.editor.page = page;
@@ -4279,6 +4470,76 @@ mod tests {
     }
 
     #[test]
+    fn access_probe_preserves_legacy_and_rejects_bad_tokens() {
+        use crate::net::Reply;
+        let mut s = State::new(Conn::default());
+        let mut tx = Tx::default();
+        assert!(s.read_only());
+        s.access_reply(
+            Reply::Err {
+                status: 404,
+                message: String::new(),
+                field: None,
+            },
+            &mut tx,
+        );
+        assert!(!s.read_only());
+        s.access_reply(Reply::Ok(r#"{"guest":true}"#.into()), &mut tx);
+        assert!(s.read_only());
+        s.access_reply(
+            Reply::Err {
+                status: 401,
+                message: String::new(),
+                field: None,
+            },
+            &mut tx,
+        );
+        assert_eq!(s.link, Link::Unauthorized);
+        assert!(s.read_only());
+    }
+
+    #[test]
+    fn guest_access_is_read_only_and_revocation_clears_logs() {
+        let mut s = State::new(Conn::default());
+        let mut tx = Tx::default();
+        s.editor.loaded = true;
+        s.system = Some(crate::demo::system());
+        s.projects = crate::demo::projects();
+        s.handle_ws_event(
+            s.ws.generation(),
+            crate::ws::WsEvent::Message(crate::ws::ServerMsg::AuthOk {
+                version: String::new(),
+                guest: true,
+            }),
+            &mut tx,
+        );
+        assert!(s.read_only() && !s.editor.loaded && s.system.is_none() && s.projects.is_empty());
+        assert!(!s.allowed(&Call::Config) && !s.allowed(&Call::System));
+        assert!(!s.allowed(&Call::RetryRun { id: "r".into() }));
+        assert!(s.allowed(&Call::Projects));
+        s.open_settings(SettingsPage::General, &mut tx);
+        assert_eq!(s.editor.page, SettingsPage::Connection);
+        let run = crate::demo::runs().remove(0);
+        s.view = View::Run { id: run.id.clone() };
+        let mut project = ProjectView {
+            name: run.project.clone(),
+            ..Default::default()
+        };
+        s.run = Some(run.clone());
+        assert!(!s.logs_allowed(&run.id));
+        project.public_logs = true;
+        s.apply_projects(vec![project.clone()], &mut tx);
+        assert!(s.logs_allowed(&run.id));
+        s.open_step = Some(0);
+        s.logs.entry((run.id.clone(), 0)).or_default().text = "old".into();
+        project.public_logs = false;
+        s.apply_projects(vec![project], &mut tx);
+        assert!(s.logs.is_empty() && s.open_step.is_none());
+        s.apply_projects(vec![], &mut tx);
+        assert!(s.run.is_none());
+    }
+
+    #[test]
     fn ws_events_update_state_and_suppress_http_polling() {
         use crate::model::{Run, RunStatus, SystemInfo};
         use crate::ws::{ServerMsg, WsEvent};
@@ -4290,6 +4551,14 @@ mod tests {
         let mut tx = Tx::default();
         let gen = s.ws.generation();
 
+        s.handle_ws_event(
+            gen,
+            WsEvent::Message(ServerMsg::AuthOk {
+                version: String::new(),
+                guest: false,
+            }),
+            &mut tx,
+        );
         // Snapshot marks WS connected and loads projects & version.
         assert!(s.handle_ws_event(
             gen,
@@ -4942,6 +5211,7 @@ mod tests {
         });
         let mut tx = Tx::default();
 
+        s.guest = Some(false);
         s.request_system();
         accepted_rx
             .recv_timeout(Duration::from_secs(3))

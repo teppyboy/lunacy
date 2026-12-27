@@ -2732,6 +2732,8 @@ mod tests {
             env: BTreeMap::new(),
         };
         let project = ProjectCfg {
+            public: false,
+            public_logs: false,
             name: "demo".into(),
             repo_path: repo.clone(),
             remote: "origin".into(),
@@ -2899,6 +2901,8 @@ mod tests {
             env: BTreeMap::new(),
         };
         let project = ProjectCfg {
+            public: false,
+            public_logs: false,
             name: "demo".into(),
             repo_path: work.clone(),
             remote: "origin".into(),
@@ -3056,6 +3060,8 @@ mod tests {
             env: BTreeMap::new(),
         };
         let project = ProjectCfg {
+            public: false,
+            public_logs: false,
             name: "paused-demo".into(),
             repo_path: work.clone(),
             remote: "origin".into(),
@@ -3214,6 +3220,8 @@ mod tests {
             env: BTreeMap::new(),
         };
         let project = ProjectCfg {
+            public: false,
+            public_logs: false,
             name: "poll-demo".into(),
             repo_path: work.clone(),
             remote: "origin".into(),
@@ -3414,6 +3422,8 @@ mod tests {
         deploy: Vec<StepCfg>,
     ) -> ProjectCfg {
         ProjectCfg {
+            public: false,
+            public_logs: false,
             name: name.into(),
             repo_path,
             remote: "origin".into(),

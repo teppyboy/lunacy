@@ -92,6 +92,9 @@ struct Cli {
         global = true
     )]
     server: String,
+    /// Read public data only, ignoring all token sources.
+    #[arg(long, global = true)]
+    guest: bool,
     /// API token. Prefer LUNACY_TOKEN or --token-file: a flag shows up in `ps`.
     #[arg(long, env = "LUNACY_TOKEN", hide_env_values = true, global = true)]
     token: Option<String>,
@@ -317,10 +320,14 @@ fn main() -> ExitCode {
         };
     let ctx = Ctx {
         server: cli.server.trim_end_matches('/').to_string(),
-        token: resolve_token(cli.token, cli.token_file),
+        token: if cli.guest {
+            String::new()
+        } else {
+            resolve_token(cli.token, cli.token_file)
+        },
         json,
     };
-    match dispatch(&ctx, cli.cmd) {
+    match dispatch(&ctx, cli.cmd, cli.guest) {
         Ok(exit) => ExitCode::from(exit as u8),
         Err(f) => {
             if ctx.json {
@@ -358,7 +365,58 @@ fn resolve_token(token: Option<String>, file: Option<PathBuf>) -> String {
         .unwrap_or_default()
 }
 
-fn dispatch(ctx: &Ctx, cmd: Cmd) -> Res<Exit> {
+fn dispatch(ctx: &Ctx, cmd: Cmd, explicit_guest: bool) -> Res<Exit> {
+    let local = matches!(
+        cmd,
+        Cmd::Schema
+            | Cmd::Config {
+                cmd: ConfigCmd::Check { .. }
+            }
+    );
+    let guest = if !local && ctx.token.is_empty() {
+        match ctx.get_value("/api/access") {
+            Ok(access) => access["guest"]
+                .as_bool()
+                .ok_or_else(|| Fail::new(Exit::Error, "invalid /api/access response"))?,
+            // Older daemons do not expose /api/access.
+            Err(e) if e.http_status == Some(404) => false,
+            Err(_) if !explicit_guest && matches!(cmd, Cmd::Doctor) => return doctor(ctx),
+            Err(e) => return Err(e),
+        }
+    } else {
+        false
+    };
+    if explicit_guest && !local && !guest {
+        return Err(Fail::new(Exit::Auth, "daemon does not offer guest access"));
+    }
+    if guest {
+        match cmd {
+            Cmd::Status => {
+                let raw = ctx.get_value("/api/projects")?;
+                let projects: Vec<Project> = decode(&raw)?;
+                ctx.out(&json!({"guest": true, "projects": raw}), || {
+                    projects
+                        .iter()
+                        .map(project_line)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+                return Ok(Exit::Ok);
+            }
+            Cmd::Projects
+            | Cmd::Project { .. }
+            | Cmd::Runs { .. }
+            | Cmd::Run { .. }
+            | Cmd::Logs { .. }
+            | Cmd::Wait { .. } => {}
+            _ => {
+                return Err(Fail::new(
+                    Exit::Auth,
+                    "guest access is read-only; this command requires an operator token",
+                ))
+            }
+        }
+    }
     match cmd {
         Cmd::Status => status(ctx),
         Cmd::Doctor => doctor(ctx),
@@ -373,7 +431,13 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> Res<Exit> {
         Cmd::Project { name } => {
             let raw = ctx.get_value(&format!("/api/projects/{}", net::seg(&name)))?;
             let p: Project = decode(&raw)?;
-            ctx.out(&raw, || project_text(&p));
+            ctx.out(&raw, || {
+                if guest {
+                    project_line(&p)
+                } else {
+                    project_text(&p)
+                }
+            });
             Ok(Exit::Ok)
         }
         Cmd::Runs { project, limit } => {
@@ -421,10 +485,7 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> Res<Exit> {
                 wait.then_some(timeout),
             )
         }
-        Cmd::Wait { run_id, timeout } => {
-            let run = wait_for(ctx, &run_id, timeout)?;
-            finish(ctx, &run)
-        }
+        Cmd::Wait { run_id, timeout } => wait_for(ctx, &run_id, timeout),
         Cmd::Cancel { target } => cancel(ctx, &target),
         Cmd::Retry { run_id, reason } => {
             let reason = reason.unwrap_or_else(|| format!("Retry of {run_id} (lunacy-cli)"));
@@ -691,17 +752,17 @@ fn trigger(
         format!("started {run_id}")
     });
     let left = deadline.map(|d| d.saturating_duration_since(Instant::now()).as_secs().max(1));
-    let run = wait_for(ctx, &run_id, left)?;
-    finish(ctx, &run)
+    wait_for(ctx, &run_id, left)
 }
 
 /// Poll a run until it finishes, reporting each step change on stderr.
-fn wait_for(ctx: &Ctx, run_id: &str, timeout: Option<u64>) -> Res<Run> {
+fn wait_for(ctx: &Ctx, run_id: &str, timeout: Option<u64>) -> Res<Exit> {
     let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s));
     let path = format!("/api/runs/{}", net::seg(run_id));
     let mut last_states: Vec<String> = Vec::new();
     loop {
-        let run: Run = ctx.get(&path)?;
+        let raw = ctx.get_value(&path)?;
+        let run: Run = decode(&raw)?;
         let states: Vec<String> = run
             .steps
             .iter()
@@ -720,7 +781,12 @@ fn wait_for(ctx: &Ctx, run_id: &str, timeout: Option<u64>) -> Res<Run> {
             last_states = states;
         }
         if !run.status.is_running() {
-            return Ok(run);
+            ctx.out(&raw, || run_text(&run));
+            return Ok(if run.status == RunStatus::Success {
+                Exit::Ok
+            } else {
+                Exit::RunFailed
+            });
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(Fail::new(
@@ -730,17 +796,6 @@ fn wait_for(ctx: &Ctx, run_id: &str, timeout: Option<u64>) -> Res<Run> {
         }
         std::thread::sleep(Duration::from_secs(2));
     }
-}
-
-/// Print a finished run; exit 0 if it succeeded, 7 otherwise.
-fn finish(ctx: &Ctx, run: &Run) -> Res<Exit> {
-    let value = serde_json::to_value(run).unwrap_or(Value::Null);
-    ctx.out(&value, || run_text(run));
-    Ok(if run.status == RunStatus::Success {
-        Exit::Ok
-    } else {
-        Exit::RunFailed
-    })
 }
 
 fn logs(
@@ -991,6 +1046,7 @@ fn schema() -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "global_args": [
             arg("--server", "url", "daemon URL; env LUNACY_SERVER; default http://127.0.0.1:7878"),
+            arg("--guest", "bool", "public reads only; ignore all tokens"),
             arg("--token", "string", "API token; env LUNACY_TOKEN"),
             arg("--token-file", "path", "token file; env LUNACY_TOKEN_FILE; default ~/.config/lunacy/api-token"),
             arg("--format", "text|json", "default: json when stdout is not a terminal"),

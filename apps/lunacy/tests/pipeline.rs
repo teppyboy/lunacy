@@ -33,6 +33,8 @@ fn shell_step(name: &str, run: &str) -> StepCfg {
 fn project(fx: &common::Fixture, state_dir: &std::path::Path, ci_run: &str) -> ProjectCfg {
     let deploy_marker = state_dir.join("deploy-ran");
     ProjectCfg {
+        public: false,
+        public_logs: false,
         name: "demo".into(),
         repo_path: fx.work.clone(),
         remote: "origin".into(),
@@ -320,6 +322,8 @@ fn reporting_is_disabled_without_token_or_webhook() {
     assert!(cfg.discord.is_none());
     // No discord URL for a project with no global default.
     let p = ProjectCfg {
+        public: false,
+        public_logs: false,
         name: "x".into(),
         repo_path: PathBuf::from("/tmp"),
         remote: "origin".into(),

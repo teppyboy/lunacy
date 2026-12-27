@@ -13,6 +13,10 @@ lunacy-cli schema        # the whole interface as JSON: commands, args, exit cod
 - **Connection.** `--server` / `LUNACY_SERVER` (default `http://127.0.0.1:7878`). Token from
   `LUNACY_TOKEN`, `--token-file` / `LUNACY_TOKEN_FILE`, or `~/.config/lunacy/api-token` when it
   exists. `--token` works too but is visible in `ps`. The CLI never prints the token.
+- **Guest access.** `lunacy-cli --guest projects` omits operator credentials even when a token file exists.
+  Use `--guest` on each request. On a [guest-enabled server](api.md#guest-access), `project`, `runs`,
+  `run` and `logs` show only public data. Logs require a separate project opt-in. The flag alone
+  cannot restrict an open, tokenless server.
 - **Output.** JSON when stdout is not a terminal, or with `--json`. One JSON document per
   command; `logs --follow` prints NDJSON. Progress of `trigger --wait` and `wait` goes to stderr
   as NDJSON events (`{"event":"started","run_id":…}`, `{"event":"step","index":…,"status":…}`),
@@ -25,7 +29,7 @@ lunacy-cli schema        # the whole interface as JSON: commands, args, exit cod
 | 1 | `error` | anything else (bad response, invalid config, …) |
 | 2 | `usage` | invalid arguments |
 | 3 | `not_found` | unknown project, run or step (HTTP 404) |
-| 4 | `auth` | missing or wrong token (HTTP 401/403) |
+| 4 | `auth` | missing or wrong token, or insufficient access (HTTP 401/403) |
 | 5 | `conflict` | not possible now, e.g. the project is already running (HTTP 409) |
 | 6 | `unreachable` | the daemon did not answer |
 | 7 | `run_failed` | a waited-for run ended as failure, error or cancelled |

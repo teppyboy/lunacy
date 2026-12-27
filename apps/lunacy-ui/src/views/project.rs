@@ -82,7 +82,7 @@ fn header(s: &State, k: &Kit, project: &Project, hair: f32, compact: bool) -> El
     };
     let triggering = s.triggering.as_deref() == Some(project.name.as_str());
     let deploying = s.force_deploying.as_deref() == Some(project.name.as_str());
-    let cancel_btn = busy.then(|| {
+    let cancel_btn = (!s.read_only() && busy).then(|| {
         let single_run_id = (active_count <= 1)
             .then(|| active_runs.first().map(|cur| cur.id.clone()))
             .flatten();
@@ -117,7 +117,7 @@ fn header(s: &State, k: &Kit, project: &Project, hair: f32, compact: bool) -> El
         .build(k)
         .key("project-cancel")
     });
-    let force_deploy_btn = has_deploy_steps(s, project).then(|| {
+    let force_deploy_btn = (!s.read_only() && has_deploy_steps(s, project)).then(|| {
         let deploy_name = project.name.clone();
         Button::new(if deploying {
             "Deploying…"
@@ -225,7 +225,7 @@ fn header(s: &State, k: &Kit, project: &Project, hair: f32, compact: bool) -> El
                 if let Some(btn) = force_deploy_btn {
                     actions = actions.child(btn.grow(1.0));
                 }
-                actions.child(run_btn.grow(1.0))
+                actions.children((!s.read_only()).then_some(run_btn.grow(1.0)))
             });
     }
 
@@ -280,7 +280,7 @@ fn header(s: &State, k: &Kit, project: &Project, hair: f32, compact: bool) -> El
     if let Some(btn) = force_deploy_btn {
         hdr = hdr.child(btn);
     }
-    hdr.child(run_btn)
+    hdr.children((!s.read_only()).then_some(run_btn))
 }
 
 fn body(s: &State, k: &Kit, project: &Project, compact: bool) -> El {
@@ -515,7 +515,7 @@ fn current_run(
             t.nowrap().truncate()
         }
     });
-    let per_run_cancel = multi_active.then(|| {
+    let per_run_cancel = (!s.read_only() && multi_active).then(|| {
         let run_id = run.id.clone();
         let cancelling = s.cancelling.as_deref() == Some(run.id.as_str())
             || s.cancelling.as_deref() == Some(project.name.as_str());
@@ -767,7 +767,8 @@ fn run_row(
                     .child(text(timing).font(k.ty.small).color(k.c.text_faint).nowrap()),
             )
     } else {
-        let retry_btn = (!project_running
+        let retry_btn = (!s.read_only()
+            && !project_running
             && matches!(
                 run.status,
                 RunStatus::Failure | RunStatus::Error | RunStatus::Cancelled

@@ -165,6 +165,8 @@ fn default_log_level() -> String {
 pub struct ServerCfg {
     pub listen: String,
     #[serde(default)]
+    pub guest_mode: bool,
+    #[serde(default)]
     pub token: String,
     /// File holding the token instead of the inline value; read trimmed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -432,6 +434,11 @@ impl ActCfg {
 #[serde(deny_unknown_fields)]
 pub struct ProjectCfg {
     pub name: String,
+    #[serde(default)]
+    pub public: bool,
+    /// Only enable if all historical and future raw step output is safe to publish.
+    #[serde(default)]
+    pub public_logs: bool,
     pub repo_path: PathBuf,
     #[serde(default = "default_remote")]
     pub remote: String,
@@ -890,6 +897,12 @@ impl Config {
                 server.token_file.is_some(),
             )?;
             check_secret_file("server.token_file", server.token_file.as_deref())?;
+            if server.guest_mode && server.token_value().is_empty() {
+                return Err(ConfigError::new(
+                    "server.token",
+                    "guest mode requires a nonempty operator token or token_file",
+                ));
+            }
         }
         if let Some(github) = &self.github {
             conflict(
@@ -1027,6 +1040,12 @@ impl Config {
         let mut seen = std::collections::BTreeSet::new();
         for (i, p) in self.projects.iter().enumerate() {
             let base = format!("project[{i}]");
+            if p.public_logs && !p.public {
+                return Err(ConfigError::new(
+                    format!("{base}.public_logs"),
+                    "public logs require a public project",
+                ));
+            }
             if p.name.trim().is_empty() {
                 return Err(ConfigError::new(
                     format!("{base}.name"),
@@ -1684,6 +1703,34 @@ deploy_refs=['master','release/v1.0']
     }
 
     #[test]
+    fn guest_access_requires_explicit_opt_in() {
+        let mut cfg: Config = toml::from_str(ACTIONS).unwrap();
+        cfg.server = Some(toml::from_str("listen='127.0.0.1:1'").unwrap());
+        assert!(!cfg.server.as_ref().unwrap().guest_mode);
+        assert!(!cfg.projects[0].public);
+        assert!(!cfg.projects[0].public_logs);
+        cfg.validate().unwrap();
+
+        cfg.server.as_mut().unwrap().guest_mode = true;
+        cfg.server.as_mut().unwrap().token = "  ".into();
+        assert_eq!(
+            cfg.validate().unwrap_err().field.as_deref(),
+            Some("server.token")
+        );
+        cfg.server.as_mut().unwrap().token = "operator".into();
+        cfg.projects[0].public_logs = true;
+        assert_eq!(
+            cfg.validate().unwrap_err().field.as_deref(),
+            Some("project[0].public_logs")
+        );
+        cfg.projects[0].public = true;
+        cfg.validate().unwrap();
+        let back: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(back.server.unwrap().guest_mode);
+        assert!(back.projects[0].public && back.projects[0].public_logs);
+    }
+
+    #[test]
     fn example_config_parses_and_validates() {
         let cfg = example();
         assert!(cfg.projects.len() >= 2);
@@ -1968,6 +2015,7 @@ chekout = "worktree"
             ..DiscordCfg::default()
         });
         cfg.server = Some(ServerCfg {
+            guest_mode: true,
             listen: "127.0.0.1:1".into(),
             token: String::new(),
             token_file: Some(token.clone()),

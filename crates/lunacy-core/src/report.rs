@@ -594,9 +594,12 @@ pub struct PhaseReporter {
     pub state_dir: PathBuf,
 }
 
-/// Per-pipeline child checks. Keep phase checks for branch protection and rerun actions.
+/// One GitHub check per configured step, with no additional phase check.
 #[derive(Default)]
-pub(crate) struct StepChecks(Vec<(usize, u64, StepStatus)>);
+pub(crate) struct StepChecks {
+    checks: Vec<(usize, u64, StepStatus)>,
+    pub first_url: Option<String>,
+}
 
 impl StepChecks {
     pub fn queue(&mut self, gh: &Github, phase: &PhaseReporter, run: &Run) {
@@ -609,7 +612,7 @@ impl StepChecks {
             .enumerate()
             .filter(|(_, s)| s.phase == phase.phase)
         {
-            // Keep legacy required checks intact, but give their children the new display names.
+            // Normalize legacy prefixes without changing custom names.
             let prefix = match phase.context.as_str() {
                 "lunacy/ci" => "Lunacy / CI",
                 "lunacy/deploy" => "Lunacy / Deploy",
@@ -630,16 +633,22 @@ impl StepChecks {
                         Some(body),
                     )
                 })
-                .and_then(|v| v["id"].as_u64().context("missing step check ID"));
+                .and_then(|v| {
+                    let id = v["id"].as_u64().context("missing step check ID")?;
+                    if self.first_url.is_none() {
+                        self.first_url = v["html_url"].as_str().map(str::to_owned);
+                    }
+                    Ok(id)
+                });
             match result {
-                Ok(id) => self.0.push((index, id, StepStatus::Pending)),
+                Ok(id) => self.checks.push((index, id, StepStatus::Pending)),
                 Err(err) => log::warn!("cannot create GitHub check for {name}: {err}"),
             }
         }
     }
 
-    pub fn sync(&mut self, gh: &Github, repo: &str, run: &Run) {
-        for (index, id, last) in &mut self.0 {
+    pub fn sync(&mut self, gh: &Github, repo: &str, run: &Run, state_dir: &std::path::Path) {
+        for (index, id, last) in &mut self.checks {
             let step = &run.steps[*index];
             if step.status == *last {
                 continue;
@@ -654,7 +663,18 @@ impl StepChecks {
                 StepStatus::Cancelled => Some("cancelled"),
             };
             let body = if let Some(result) = conclusion {
-                json!({"status":"completed","conclusion":result,"completed_at":iso8601_now()})
+                let mut summary = steps_markdown(run, 50);
+                let failed = matches!(step.status, StepStatus::Failure | StepStatus::Timeout);
+                if failed {
+                    summary.push('\n');
+                    summary.push_str(&failing_log_markdown(state_dir, run, 150));
+                }
+                let mut body = json!({"status":"completed","conclusion":result,"completed_at":iso8601_now(),
+                    "output":{"title":truncate_chars(&format!("{}: {}",step.name,step.status.word()),250),"summary":truncate_chars(&summary,65000)}});
+                if failed {
+                    body["actions"] = json!(check_run_actions(step.phase, result));
+                }
+                body
             } else {
                 json!({"status":"in_progress","started_at":iso8601_now()})
             };
@@ -678,26 +698,10 @@ impl Github {
         match self.mode {
             GithubMode::Status => {
                 self.post_status(&r.repo, &r.sha, "pending", &r.context, "queued")?;
-                Ok(None)
+                Ok(Some(CheckHandle { id: 0, url: None }))
             }
-            GithubMode::Checks => {
-                let body = self.create_check(
-                    &r.repo,
-                    &r.sha,
-                    &r.context,
-                    &r.run_id,
-                    r.details_url.as_deref(),
-                )?;
-                let id = body
-                    .get("id")
-                    .and_then(Value::as_u64)
-                    .context("check run has no id")?;
-                let url = body
-                    .get("html_url")
-                    .and_then(Value::as_str)
-                    .map(|s| s.to_string());
-                Ok(Some(CheckHandle { id, url }))
-            }
+            // StepChecks already owns every check for this phase.
+            GithubMode::Checks => Ok(None),
         }
     }
 
@@ -894,7 +898,7 @@ mod tests {
         };
         let mut checks = StepChecks::default();
         checks.queue(&gh, &report, &run);
-        assert!(checks.0.is_empty());
+        assert!(checks.checks.is_empty());
         gh.mode = GithubMode::Checks;
         let server = std::thread::spawn(move || {
             let mut requests = Vec::new();
@@ -911,13 +915,14 @@ mod tests {
             }
             requests
         });
+        assert!(gh.start_phase(&report).unwrap().is_none());
         checks.queue(&gh, &report, &run);
         checks.queue(
             &gh,
             &PhaseReporter {
                 phase: Phase::Deploy,
                 context: "Lunacy / Deploy".into(),
-                ..report
+                ..report.clone()
             },
             &run,
         );
@@ -928,8 +933,8 @@ mod tests {
             (2, StepStatus::Skipped),
         ] {
             run.steps[n].status = state;
-            checks.sync(&gh, "org/demo", &run);
-            checks.sync(&gh, "org/demo", &run);
+            checks.sync(&gh, "org/demo", &run, &report.state_dir);
+            checks.sync(&gh, "org/demo", &run, &report.state_dir);
         }
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 7);
@@ -945,6 +950,12 @@ mod tests {
             assert_eq!(requests[i].1["status"], "queued");
         }
         assert_eq!(requests[3].1["status"], "in_progress");
+        assert!(requests[5].1["output"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Test"));
+        assert_eq!(requests[5].1["actions"][0]["identifier"], "retry_ci");
+        assert!(requests[6].1.get("actions").is_none());
         for (i, result) in ["success", "failure", "skipped"].iter().enumerate() {
             assert!(requests[i + 4].0.contains(&format!("check-runs/{}", i + 1)));
             assert_eq!(requests[i + 4].1["conclusion"], *result);

@@ -425,9 +425,12 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
             }
         }
     }
+    if run.github_url.is_none() {
+        run.github_url = step_checks.first_url.take();
+    }
     let mut sync_checks = |run: &Run| {
         if let Some((gh, repo)) = target {
-            step_checks.sync(gh, repo, run);
+            step_checks.sync(gh, repo, run, ctx.state_dir);
         }
     };
     let ci_ok = if skip_ci {
@@ -461,8 +464,7 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
             needs_ci_dir,
         );
         finish_report(ctx, project, &run, &ci_check, Phase::Ci, repo.as_deref());
-        // The CI check run's page is what the UI and Discord link to.
-        run.github_url = ci_check.as_ref().and_then(|c| c.url.clone());
+
         ok
     };
 
@@ -530,9 +532,6 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
                         Phase::Deploy,
                         repo.as_deref(),
                     );
-                    if run.github_url.is_none() {
-                        run.github_url = deploy_check.as_ref().and_then(|c| c.url.clone());
-                    }
                 }
                 DeployLockOutcome::Cancelled => {
                     run.status = RunStatus::Cancelled;

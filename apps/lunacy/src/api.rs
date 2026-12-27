@@ -650,6 +650,13 @@ fn release_reserved_slot(state: &Arc<ApiState>, project_name: &str, slot: usize)
     ws.emit_projects_updated();
 }
 
+fn actions_only_error() -> Response {
+    error_response(
+        409,
+        "GitHub Actions projects require a verified workflow run",
+    )
+}
+
 fn handle_trigger(state: &Arc<ApiState>, body: &str, name: &str) -> Response {
     let parsed: TriggerBody = if body.trim().is_empty() {
         TriggerBody::default()
@@ -676,9 +683,11 @@ fn handle_trigger(state: &Arc<ApiState>, body: &str, name: &str) -> Response {
     let tx_opt = state.commands.lock().expect("commands").get(name).cloned();
     let (tx, resolved_sha, git_ref, pr_ctx, reserved, ws) = {
         let mut shared = state.shared.lock().expect("shared");
-        let max_concurrent = shared
-            .config
-            .project(name)
+        let cfg_p = shared.config.project(name);
+        if cfg_p.is_some_and(|c| c.github_actions.is_some()) {
+            return actions_only_error();
+        }
+        let max_concurrent = cfg_p
             .map(|c| c.effective_max_concurrent_runs())
             .unwrap_or(1);
         let ws = shared.ws.clone();
@@ -827,6 +836,9 @@ fn handle_deploy_project(state: &Arc<ApiState>, body: &str, name: &str) -> Respo
         }
     };
 
+    if project_cfg.github_actions.is_some() {
+        return actions_only_error();
+    }
     if project_cfg.deploy.is_empty() {
         return error_response(400, "project has no deploy steps");
     }
@@ -854,9 +866,11 @@ fn handle_deploy_project(state: &Arc<ApiState>, body: &str, name: &str) -> Respo
 
     let (reserved, ws) = {
         let mut shared = state.shared.lock().expect("shared");
-        let max_concurrent = shared
-            .config
-            .project(name)
+        let cfg_p = shared.config.project(name);
+        if cfg_p.is_some_and(|c| c.github_actions.is_some()) {
+            return actions_only_error();
+        }
+        let max_concurrent = cfg_p
             .map(|c| c.effective_max_concurrent_runs())
             .unwrap_or(1);
         let ws = shared.ws.clone();
@@ -948,6 +962,9 @@ fn handle_deploy_run(state: &Arc<ApiState>, body: &str, id: &str) -> Response {
         };
         if cfg_p.deploy.is_empty() {
             return error_response(400, "project has no deploy steps");
+        }
+        if cfg_p.github_actions.is_some() {
+            return actions_only_error();
         }
         let max_c = cfg_p.effective_max_concurrent_runs();
         let ws = shared.ws.clone();
@@ -1079,6 +1096,9 @@ fn handle_retry_run(state: &Arc<ApiState>, body: &str, id: &str) -> Response {
         let Some(cfg_p) = shared.config.project(&run.project) else {
             return error_response(404, "project not found");
         };
+        if cfg_p.github_actions.is_some() {
+            return actions_only_error();
+        }
         let max_c = cfg_p.effective_max_concurrent_runs();
         let ws = shared.ws.clone();
         let Some(p) = shared.projects.iter_mut().find(|p| p.name == run.project) else {
@@ -1765,6 +1785,7 @@ struct WebhookPayload {
     zen: Option<String>,
     #[serde(default)]
     repository: Option<WebhookRepo>,
+    workflow_run: Option<WebhookWorkflowRun>,
     #[serde(default)]
     check_run: Option<WebhookCheckRun>,
     #[serde(default)]
@@ -1783,6 +1804,18 @@ struct WebhookPayload {
     sender: Option<WebhookUser>,
     #[serde(default)]
     pusher: Option<WebhookPusher>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebhookWorkflowRun {
+    id: u64,
+    run_attempt: Option<u64>,
+    event: String,
+    status: String,
+    conclusion: Option<String>,
+    path: String,
+    head_branch: Option<String>,
+    head_repository: Option<WebhookRepo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1985,6 +2018,66 @@ fn handle_webhook(state: &Arc<ApiState>, headers: &HeaderMap, body_bytes: &[u8])
             record_webhook(state, "ping", full_name, delivery_id, "pong", false);
             json_response(200, &json!({"ok": true, "pong": true, "zen": zen}))
         }
+        "workflow_run" => {
+            let mut queued = Vec::new();
+            // The worker re-fetches the run and verifies the current branch head before deployment.
+            if let (Some(repo), Some(run)) = (
+                full_name.as_deref(),
+                payload.workflow_run.filter(|run| {
+                    payload.action.as_deref() == Some("completed")
+                        && run.id != 0
+                        && run.run_attempt == Some(1)
+                        && run.event == "push"
+                        && run.status == "completed"
+                        && run.conclusion.as_deref() == Some("success")
+                }),
+            ) {
+                let shared = state.shared.lock().expect("shared");
+                for p in &shared.projects {
+                    let Some(cfg) = shared.config.project(&p.name) else {
+                        continue;
+                    };
+                    let Some(actions) = &cfg.github_actions else {
+                        continue;
+                    };
+                    if !cfg.is_enabled()
+                        || cfg.effective_trigger_mode(&shared.config.general) == TriggerMode::Poll
+                        || !run
+                            .head_repository
+                            .as_ref()
+                            .and_then(|r| r.full_name.as_deref())
+                            .is_some_and(|head| head.eq_ignore_ascii_case(repo))
+                        || !project_github_repo(p, &shared.config)
+                            .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+                        || run.path.strip_prefix(".github/workflows/")
+                            != Some(actions.workflow.as_str())
+                        || !run
+                            .head_branch
+                            .as_ref()
+                            .is_some_and(|branch| actions.deploy_refs.contains(branch))
+                    {
+                        continue;
+                    }
+                    if commands
+                        .get(&p.name)
+                        .is_some_and(|tx| tx.send(Command::WorkflowRun { id: run.id }).is_ok())
+                    {
+                        queued.push(p.name.clone());
+                    }
+                }
+            }
+            let accepted = !queued.is_empty();
+            let outcome = if accepted {
+                "queued for verification"
+            } else {
+                "no eligible workflow run"
+            };
+            record_webhook(state, event_kind, full_name, delivery_id, outcome, accepted);
+            json_response(
+                202,
+                &json!({"queued":accepted,"projects":queued,"reason":outcome}),
+            )
+        }
         "pull_request" => {
             let action = payload.action.as_deref().unwrap_or("");
             if !matches!(action, "opened" | "synchronize" | "reopened") {
@@ -2125,7 +2218,7 @@ fn handle_webhook(state: &Arc<ApiState>, headers: &HeaderMap, body_bytes: &[u8])
                     let Some(cfg_p) = shared.config.project(&p.name) else {
                         continue;
                     };
-                    if !cfg_p.watch_prs {
+                    if cfg_p.github_actions.is_some() || !cfg_p.watch_prs {
                         continue;
                     }
                     if !cfg_p.is_enabled() {
@@ -2272,6 +2365,9 @@ fn handle_webhook(state: &Arc<ApiState>, headers: &HeaderMap, body_bytes: &[u8])
                     let Some(cfg_p) = shared.config.project(&p.name) else {
                         continue;
                     };
+                    if cfg_p.github_actions.is_some() {
+                        continue;
+                    }
                     let ref_match = raw_ref == format!("refs/heads/{}", cfg_p.branch)
                         || config::matches_deploy_ref(cfg_p, &raw_ref, false)
                         || (is_tag && cfg_p.watch_tags);
@@ -2421,6 +2517,9 @@ fn handle_webhook(state: &Arc<ApiState>, headers: &HeaderMap, body_bytes: &[u8])
                         continue;
                     }
                     if let Some(cfg_p) = shared.config.project(&p.name) {
+                        if cfg_p.github_actions.is_some() {
+                            continue;
+                        }
                         if !cfg_p.is_enabled() {
                             filtered_by_paused = true;
                             continue;

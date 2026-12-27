@@ -1653,7 +1653,7 @@ jobs:
         };
         let platforms = BTreeMap::from([("ubuntu-latest".to_string(), "img".to_string())]);
         let args = build_args(&plan, &step, &platforms, &ActCfg::default(), false);
-        let joined = args.join(" ");
+        let joined = args.join(" ").replace('\\', "/");
 
         assert!(
             joined.contains(&format!("--artifact-server-port {port}")),

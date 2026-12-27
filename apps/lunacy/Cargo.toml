@@ -25,6 +25,7 @@ toml.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+zip.workspace = true
 lunacy-client.workspace = true
 serde_ignored.workspace = true
 fs2.workspace = true

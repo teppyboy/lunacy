@@ -252,6 +252,9 @@ fn once(
             cfg.projects.iter().map(|p| &p.name).collect::<Vec<_>>()
         )
     })?;
+    if project.github_actions.is_some() {
+        bail!("lunacy once cannot deploy a GitHub Actions project without a verified workflow run");
+    }
     let state_dir = cfg.state_dir();
     std::fs::create_dir_all(&state_dir)?;
 
@@ -329,6 +332,7 @@ fn once(
         pr: None,
         deploy_only: false,
         force_deploy: false,
+        action: None,
         trigger_reason,
     };
     let run = pipeline::run_pipeline_spec(&ctx, &project, &spec);

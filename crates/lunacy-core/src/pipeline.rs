@@ -39,6 +39,7 @@ pub struct RunSpec {
     pub pr: Option<PrContext>,
     pub deploy_only: bool,
     pub force_deploy: bool,
+    pub action: Option<crate::report::ActionsRun>,
     pub trigger_reason: Option<String>,
 }
 
@@ -238,6 +239,7 @@ pub fn run_pipeline(ctx: &Ctx<'_>, project: &ProjectCfg, sha: &str, trigger: Tri
         pr: None,
         deploy_only: false,
         force_deploy: false,
+        action: None,
         trigger_reason: None,
     };
     run_pipeline_spec(ctx, project, &spec)
@@ -249,6 +251,44 @@ fn deploy_target_summary(project: &ProjectCfg) -> String {
     } else {
         project.deploy_refs.join(", ")
     }
+}
+
+fn verified_action<'a>(
+    ctx: &'a Ctx<'_>,
+    project: &'a ProjectCfg,
+    spec: &'a RunSpec,
+    repo: Option<&'a str>,
+) -> Result<Option<impl FnOnce() -> Result<TempDir> + 'a>> {
+    let Some(cfg) = &project.github_actions else {
+        anyhow::ensure!(spec.action.is_none(), "unexpected workflow run");
+        return Ok(None);
+    };
+    let action = spec
+        .action
+        .as_ref()
+        .context("verified workflow run required")?;
+    anyhow::ensure!(
+        !spec.force_deploy
+            && !matches!(spec.trigger, Trigger::ForceDeploy)
+            && spec.pr.is_none()
+            && spec.sha == action.sha
+            && spec.git_ref == action.branch
+            && cfg.deploy_refs.contains(&action.branch)
+            && project.deploy.iter().all(|s| s.kind == StepKind::Shell),
+        "workflow run not eligible for deployment"
+    );
+    let gh = ctx.github.context("GitHub authentication required")?;
+    let repo = repo.context("GitHub repository required")?;
+    anyhow::ensure!(
+        gh.verified_action(repo, cfg, action.id)?.as_ref() == Some(action),
+        "workflow run no longer verified"
+    );
+    // Delay the download until the project deploy lock is held.
+    Ok(Some(move || -> Result<TempDir> {
+        let dir = TempDir::new()?;
+        gh.download_actions(repo, cfg, action, dir.path())?;
+        Ok(dir)
+    }))
 }
 
 /// Run the pipeline for a full [`RunSpec`] (branch, PR, tag, or forced deploy).
@@ -291,6 +331,19 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
             log::warn!("[{}] discord start notification failed: {e}", project.name);
         }
     }
+
+    let source = match verified_action(ctx, project, spec, repo.as_deref()) {
+        Ok(source) => source,
+        Err(e) => {
+            run.status = RunStatus::Error;
+            run.failed_step = Some(format!("GitHub Actions: {e:#}"));
+            for step in &mut run.steps {
+                step.status = StepStatus::Skipped;
+            }
+            finish(ctx, &mut run, repo.as_deref(), discord.as_ref());
+            return run;
+        }
+    };
 
     // PRs and non-default branches/tags ALWAYS run in an isolated git worktree so the
     // production checkout is never mutated.
@@ -337,7 +390,7 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
     let mut ci_dir: Option<PathBuf> = None;
 
     let needs_ci_dir = spec.deploy_only && deploy_needs_ci_dir(project, ctx.os);
-    let ci_ok = if spec.deploy_only && !needs_ci_dir {
+    let ci_ok = if source.is_some() || (spec.deploy_only && !needs_ci_dir) {
         for step in run.steps.iter_mut().filter(|s| s.phase == Phase::Ci) {
             step.status = StepStatus::Skipped;
         }
@@ -372,7 +425,8 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
         ok
     };
 
-    let allow_deploy = spec.force_deploy
+    let allow_deploy = source.is_some()
+        || spec.force_deploy
         || crate::config::matches_deploy_ref(project, &spec.git_ref, spec.pr.is_some());
 
     if !project.deploy.is_empty() {
@@ -397,20 +451,39 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
                 DeployLockOutcome::Acquired(_deploy_guard) => {
                     let deploy_check =
                         start_report(ctx, project, &run, repo.as_deref(), Phase::Deploy);
-                    run_steps(
-                        ctx,
-                        project,
-                        spec,
-                        &mut run,
-                        Phase::Deploy,
-                        &workdir,
-                        &mut ci_dir,
-                        &throttle,
-                        &deploy_check,
-                        repo.as_deref(),
-                        pipeline_deadline,
-                        false,
-                    );
+                    match source.map(|download| download()).transpose() {
+                        Err(e) => {
+                            run.status = RunStatus::Error;
+                            run.failed_step = Some(format!("GitHub Actions artifacts: {e:#}"));
+                            let mut deploy =
+                                run.steps.iter_mut().filter(|s| s.phase == Phase::Deploy);
+                            if let Some(first) = deploy.next() {
+                                first.status = StepStatus::Failure;
+                            }
+                            for step in deploy {
+                                step.status = StepStatus::Skipped;
+                            }
+                        }
+                        Ok(dir) => {
+                            if let Some(dir) = &dir {
+                                ci_dir = Some(dir.path().to_owned());
+                            }
+                            run_steps(
+                                ctx,
+                                project,
+                                spec,
+                                &mut run,
+                                Phase::Deploy,
+                                &workdir,
+                                &mut ci_dir,
+                                &throttle,
+                                &deploy_check,
+                                repo.as_deref(),
+                                pipeline_deadline,
+                                false,
+                            );
+                        }
+                    }
                     finish_report(
                         ctx,
                         project,
@@ -856,6 +929,12 @@ fn base_env(
     // The act clone, so a deploy step can pick up what the CI job built in it.
     if let Some(dir) = ci_dir {
         env.insert("LUNACY_CI_DIR".into(), dir.to_string_lossy().to_string());
+        if spec.action.is_some() {
+            env.insert(
+                "LUNACY_ARTIFACT_DIR".into(),
+                dir.to_string_lossy().to_string(),
+            );
+        }
     }
     if cache_enabled(ctx, project) {
         let cache_root = ctx.cfg.act().effective_cache_dir(ctx.state_dir);
@@ -1809,6 +1888,7 @@ mod tests {
             enabled: None,
             github_repo: None,
             github_enabled: None,
+            github_actions: None,
             checkout: Checkout::Worktree,
             poll_interval: None,
             trigger_mode: None,
@@ -1848,6 +1928,7 @@ mod tests {
             pr: None,
             deploy_only: false,
             force_deploy: false,
+            action: None,
             trigger_reason: None,
         };
         let noop = |_: &Run| {};
@@ -1891,5 +1972,19 @@ mod tests {
             Some(expected1.to_string_lossy().as_ref())
         );
         assert!(expected1.is_dir());
+
+        let legacy = base_env(&ctx1, &run, &project, &spec, &repo, Some(&repo));
+        assert!(!legacy.contains_key("LUNACY_ARTIFACT_DIR"));
+        let actions = RunSpec {
+            action: Some(crate::report::ActionsRun {
+                id: 1,
+                workflow_id: 2,
+                sha: run.sha.clone(),
+                branch: project.branch.clone(),
+            }),
+            ..spec
+        };
+        let env = base_env(&ctx1, &run, &project, &actions, &repo, Some(&repo));
+        assert_eq!(env["LUNACY_ARTIFACT_DIR"], env["LUNACY_CI_DIR"]);
     }
 }

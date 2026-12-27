@@ -30,6 +30,7 @@ serde_yaml = "0.9"
 sha2 = "0.11"
 tempfile = "3"
 tiny_http = "0.12"
+zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
 toml = "1"
 toml_edit = "0.25"

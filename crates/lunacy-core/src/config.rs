@@ -443,6 +443,9 @@ pub struct ProjectCfg {
     /// `owner/name`; derived from the remote URL when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_repo: Option<String>,
+    /// Use verified GitHub Actions artifacts instead of local CI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_actions: Option<GithubActionsCfg>,
     /// Set to `false` to suppress GitHub status/check reporting for this project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_enabled: Option<bool>,
@@ -507,6 +510,86 @@ pub struct ProjectCfg {
     pub ci: Vec<StepCfg>,
     #[serde(default)]
     pub deploy: Vec<StepCfg>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubActionsCfg {
+    /// Filename under `.github/workflows/`.
+    pub workflow: String,
+    pub artifacts: Vec<String>,
+    /// Exact branch names, never ref patterns or tags.
+    pub deploy_refs: Vec<String>,
+}
+
+fn safe_component(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn safe_artifact(name: &str) -> bool {
+    // Windows device names remain reserved even with an extension.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    safe_component(name)
+        && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !matches!(
+            stem.as_bytes(),
+            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+        )
+}
+
+fn exact_branch(name: &str) -> bool {
+    !name.starts_with('-')
+        && !name.starts_with("refs/")
+        && !name.starts_with("tags/")
+        && name != "HEAD"
+        && name
+            .split('/')
+            .all(|part| safe_component(part) && !part.ends_with(".lock"))
+}
+
+impl GithubActionsCfg {
+    fn validate(&self, base: &str) -> std::result::Result<(), ConfigError> {
+        if !safe_artifact(&self.workflow)
+            || !(self.workflow.ends_with(".yml") || self.workflow.ends_with(".yaml"))
+        {
+            return Err(ConfigError::new(
+                format!("{base}.workflow"),
+                "expected a .yml or .yaml filename",
+            ));
+        }
+        for (field, names, valid) in [
+            (
+                "artifacts",
+                &self.artifacts,
+                safe_artifact as fn(&str) -> bool,
+            ),
+            ("deploy_refs", &self.deploy_refs, exact_branch),
+        ] {
+            let mut seen = std::collections::BTreeSet::new();
+            if names.is_empty()
+                || names
+                    .iter()
+                    .any(|name| !valid(name) || !seen.insert(name.to_ascii_lowercase()))
+            {
+                return Err(ConfigError::new(
+                    format!("{base}.{field}"),
+                    "expected a nonempty list of distinct safe names without patterns",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_remote() -> String {
@@ -978,6 +1061,29 @@ impl Config {
                     format!("{base}.branch"),
                     "must not be empty",
                 ));
+            }
+            if let Some(actions) = &p.github_actions {
+                let field = format!("{base}.github_actions");
+                if !self.github_enabled_for(p)
+                    || !p.github_repo.as_deref().is_some_and(|repo| {
+                        is_owner_name(repo) && repo.split('/').all(safe_component)
+                    })
+                {
+                    return Err(ConfigError::new(field, "requires enabled GitHub credentials and explicit github_repo = 'owner/name'"));
+                }
+                if !p.ci.is_empty()
+                    || p.deploy.is_empty()
+                    || p.deploy.iter().any(|step| step.kind != StepKind::Shell)
+                {
+                    return Err(ConfigError::new(
+                        field,
+                        "requires shell deploy steps and no local ci",
+                    ));
+                }
+                if p.watch_prs || p.watch_tags || !p.deploy_refs.is_empty() {
+                    return Err(ConfigError::new(field, "use only github_actions.deploy_refs, not watch_prs, watch_tags or project.deploy_refs"));
+                }
+                actions.validate(&field)?;
             }
             if p.ci.is_empty() && p.deploy.is_empty() {
                 return Err(ConfigError::new(
@@ -1508,6 +1614,70 @@ impl ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_pipelines_do_not_opt_into_actions() {
+        for steps in [
+            "ci = [{name='test', run='true'}]",
+            "ci = [{name='build', kind='act', workflow='.github/workflows/build.yml'}]",
+            "deploy = [{name='ship', run='true'}]",
+        ] {
+            let cfg: Config =
+                toml::from_str(&format!("[[project]]\nname='app'\nrepo_path='.'\n{steps}"))
+                    .unwrap();
+            cfg.validate().unwrap();
+            assert!(cfg.projects[0].github_actions.is_none());
+            assert!(!toml::to_string(&cfg).unwrap().contains("github_actions"));
+        }
+    }
+
+    const ACTIONS: &str = r#"
+[github]
+token='test'
+[[project]]
+name='app'
+repo_path='.'
+github_repo='org/app'
+deploy=[{name='ship', run='true'}]
+[project.github_actions]
+workflow='build.yml'
+artifacts=['web','app-x64.zip']
+deploy_refs=['master','release/v1.0']
+"#;
+
+    #[test]
+    fn actions_requires_safe_exact_names_and_shell_deploy() {
+        let cfg: Config = toml::from_str(ACTIONS).unwrap();
+        cfg.validate().unwrap();
+        for (from, to) in [
+            ("build.yml", "../build.yml"),
+            ("build.yml", "build.txt"),
+            ("'web','app-x64.zip'", ""),
+            ("web", "../web"),
+            ("web", "NUL.txt"),
+            ("web", "APP-X64.zip"),
+            ("web", "web."),
+            ("web", "x\\y"),
+            ("'master','release/v1.0'", ""),
+            ("master", "release/*"),
+            ("master", "refs/heads/master"),
+            ("master", "tags/v1"),
+            ("master", "a//b"),
+            ("master", "a.lock/b"),
+            ("master", "RELEASE/v1.0"),
+            ("deploy=", "watch_prs=true\ndeploy="),
+            ("deploy=", "watch_tags=true\ndeploy="),
+            ("deploy=", "deploy_refs=['*']\ndeploy="),
+            ("deploy=", "ci=[{name='test',run='true'}]\ndeploy="),
+            ("run='true'", "kind='act',workflow='a.yml'"),
+            ("deploy=[{name='ship', run='true'}]", ""),
+            ("github_repo='org/app'", ""),
+            ("token='test'", ""),
+        ] {
+            let invalid: Config = toml::from_str(&ACTIONS.replace(from, to)).unwrap();
+            assert!(invalid.validate().is_err(), "accepted {from} -> {to}");
+        }
+    }
 
     fn example() -> Config {
         Config::load(&crate::example_config_path()).expect("example config parses")

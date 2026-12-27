@@ -237,6 +237,41 @@ timeout = 900
 
 See [`config.example.toml`](config.example.toml) for a complete, heavily annotated reference including self-CI and rolling pre-release configuration.
 
+### Deploy artifacts from GitHub Actions
+
+Add this project to deploy an existing GitHub build instead of running CI locally. Omit `[project.github_actions]` to keep the usual local CI, ref filters and retry behavior.
+
+```toml
+[[project]]
+name = "site"
+repo_path = "/srv/site"
+github_repo = "owner/site"
+branch = "master"
+checkout = "none"
+trigger_mode = "both"
+
+[project.github_actions]
+workflow = "build.yml"
+artifacts = ["web", "manifest"]
+deploy_refs = ["master"]
+
+[[project.deploy]]
+kind = "shell"
+run = '''
+set -eu
+test -s "$LUNACY_ARTIFACT_DIR/manifest/version.txt"
+rsync -a --delete "$LUNACY_ARTIFACT_DIR/web/" /var/www/site/
+'''
+```
+
+Grant the GitHub App installation or fine-grained token **Actions: Read** (runs and artifacts) and **Contents: Read** (branch heads) on the repository, in addition to any reporting permissions. For webhooks, subscribe to **Workflow run** and configure the signed `POST /api/github/webhook` endpoint. A `workflow_run` completion tells Lunacy which run to check. Polling queries GitHub Actions at `poll_interval` instead; `both` uses both sources so polling can catch missed deliveries.
+
+Lunacy checks GitHub's API, not just the payload. Only a successful, completed first attempt of a same-repository `push` to the current head of an allowed branch qualifies. Use the workflow filename (here `.github/workflows/build.yml`) and exact branch names in the nested `deploy_refs`, not globs or tags. PRs, manual dispatches and reruns do not qualify. Reruns can mix artifacts from different attempts. Protect these branches and workflow files: anyone who controls the build can change what you publish.
+
+List exact artifact names, omit `[[project.ci]]` and use only shell deploy steps. Each artifact extracts into its own directory under `LUNACY_ARTIFACT_DIR`. For example, the root of the `web` upload becomes `web/`. In this mode `LUNACY_CI_DIR` points to the same artifact root, not a source checkout.
+
+Automatic deployment is **at most once** per project and workflow run ID. Keep the daemon state directory persistent across restarts. Duplicate deliveries and polls do not retry a claimed run, even if deployment fails or the daemon stops midway. Check the published files before pushing a new commit to deploy again.
+
 ## Platform & Service Guides
 
 <details>
@@ -330,7 +365,7 @@ Lunacy exposes `POST /api/github/webhook` whenever `[github] webhook_secret` (or
 1. In your repository, go to **Settings → Webhooks → Add webhook**.
 2. Set **Payload URL** to `https://<your-host>/api/github/webhook` and **Content type** to `application/json`.
 3. Generate a secret and save it to `[github] webhook_secret` or `webhook_secret_file`.
-4. Subscribe to **Pushes** and **Pull requests** (for `watch_prs = true`).
+4. For artifact deployments subscribe to **Workflow runs**. For local CI subscribe to **Pushes** and **Pull requests** (for `watch_prs = true`).
 
 #### GitHub App (Rich Check Runs + Retry Action Buttons)
 1. Go to **GitHub → Settings → Developer settings → GitHub Apps → New GitHub App**.
@@ -340,7 +375,8 @@ Lunacy exposes `POST /api/github/webhook` whenever `[github] webhook_secret` (or
    - **Contents:** Read
    - **Metadata:** Read
    - **Pull requests:** Read (for `watch_prs` / PR triggers)
-3. Subscribe to events: **`push`**, **`pull_request`**, **`check_run`**, and **`check_suite`**.
+   - **Actions:** Read (for artifact deployments)
+3. Subscribe to `workflow_run` for artifact deployments. For local CI subscribe to events: **`push`**, **`pull_request`**, **`check_run`**, and **`check_suite`**.
 4. Set **Webhook URL** to `https://<your-host>/api/github/webhook` and put the same secret in `[github.app] webhook_secret` (or `webhook_secret_file`).
 5. Generate a private key, save the `.pem` file, and set `app_id` and `private_key_path` under `[github.app]`. Install the App on your repositories (`installation_id` is auto-discovered if omitted).
 6. Set `[server] public_url` so Check Run **Details** links open directly to `#/runs/{id}` in the web UI.

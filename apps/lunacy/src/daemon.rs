@@ -497,6 +497,9 @@ impl ProjectState {
 /// A request from the API to the owner worker.
 #[derive(Debug, Clone)]
 pub enum Command {
+    WorkflowRun {
+        id: u64,
+    },
     Trigger {
         sha: Option<String>,
         force: bool,
@@ -1001,6 +1004,58 @@ fn spawn_queued_trigger_task(
     });
 }
 
+fn action_claim_path(state: &Path, project: &str, repo: &str, workflow: u64, run: u64) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let scope = Sha256::digest(format!("{project}\0{}", repo.to_ascii_lowercase()));
+    use std::fmt::Write;
+    let mut key = String::with_capacity(64);
+    for byte in scope {
+        write!(key, "{byte:02x}").expect("writing to string");
+    }
+    state
+        .join("actions-claims")
+        .join(key)
+        .join(format!("{workflow}-{run}"))
+}
+
+// The empty marker itself is the claim. Never remove it on cancellation or failure.
+fn claim_action(path: &Path) -> std::io::Result<bool> {
+    std::fs::create_dir_all(path.parent().expect("claim directory"))?;
+    match std::fs::File::create_new(path) {
+        Ok(file) => {
+            file.sync_all()?;
+            #[cfg(unix)]
+            std::fs::File::open(path.parent().expect("claim directory"))?.sync_all()?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn prepare_action(
+    project: &ProjectCfg,
+    run: &crate::report::ActionsRun,
+    path: &Path,
+    git_lock: &Mutex<()>,
+) -> anyhow::Result<bool> {
+    if path.try_exists()? {
+        return Ok(false);
+    }
+    if project.checkout != config::Checkout::None
+        || !pipeline::is_default_branch_ref(project, &run.branch)
+    {
+        let _git = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+        git::fetch(&project.repo_path, &project.remote, &run.branch)?;
+        let head = git::upstream_sha(&project.repo_path, &project.remote, &run.branch)?;
+        anyhow::ensure!(
+            head == run.sha,
+            "fetched branch no longer matches verified Actions commit"
+        );
+    }
+    Ok(claim_action(path)?)
+}
+
 type RunDoneCallback = Box<dyn FnOnce(&Run) + Send>;
 
 #[allow(clippy::too_many_arguments)]
@@ -1014,6 +1069,7 @@ fn spawn_spec_task(
     shutdown: &Arc<AtomicBool>,
     running_tasks: &mut Vec<RunningTask>,
     on_done: Option<RunDoneCallback>,
+    action_scope: Option<(&str, u64)>,
 ) {
     let busy: Vec<usize> = running_tasks.iter().map(|t| t.slot).collect();
     let project_max = project.effective_max_concurrent_runs();
@@ -1029,6 +1085,35 @@ fn spawn_spec_task(
         return;
     };
 
+    if let Some(run) = &spec.action {
+        let (repo, generation) = action_scope.expect("verified Actions scope");
+        let path = {
+            let s = shared.lock().expect("shared");
+            s.projects
+                .iter()
+                .find(|p| {
+                    p.name == project.name
+                        && p.cancel_generation.load(Ordering::SeqCst) == generation
+                })
+                .map(|_| {
+                    action_claim_path(&s.state_dir, &project.name, repo, run.workflow_id, run.id)
+                })
+        };
+        let claimed = path.is_some_and(|path| {
+            prepare_action(&project, run, &path, repo_git_lock).unwrap_or_else(|e| {
+                log::warn!(
+                    "[{}] cannot prepare Actions run {}: {e:#}",
+                    project.name,
+                    run.id
+                );
+                false
+            })
+        });
+        if !claimed || cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
+            release_reserved_slot_shared(shared, &project.name, slot);
+            return;
+        }
+    }
     let shared_clone = shared.clone();
     let deploy_lock = deploy_lock.clone();
     let repo_git_lock = repo_git_lock.clone();
@@ -1082,6 +1167,7 @@ fn worker_loop(
         .checked_sub(Duration::from_secs(3600))
         .unwrap_or_else(Instant::now);
     let mut queued: VecDeque<QueuedTrigger> = VecDeque::new();
+    let mut workflow_ids = VecDeque::new();
     let mut want_reload = false;
     let deploy_lock = Arc::new(Mutex::new(()));
     let repo_git_lock = Arc::new(Mutex::new(()));
@@ -1119,6 +1205,7 @@ fn worker_loop(
             .unwrap_or(seen_cancel_gen);
         if cur_cancel_gen != seen_cancel_gen {
             seen_cancel_gen = cur_cancel_gen;
+            workflow_ids.clear();
             discard_queued_triggers(&shared, &name, &mut queued);
         }
 
@@ -1131,7 +1218,9 @@ fn worker_loop(
                     return;
                 }
                 Command::Reload => want_reload = true,
+                Command::WorkflowRun { id } => workflow_ids.push_back(id),
                 Command::CancelQueued => {
+                    workflow_ids.clear();
                     discard_queued_triggers(&shared, &name, &mut queued);
                 }
                 Command::Trigger {
@@ -1189,6 +1278,12 @@ fn worker_loop(
         }
 
         let project_max = project.effective_max_concurrent_runs();
+
+        if project.github_actions.is_some() {
+            discard_queued_triggers(&shared, &name, &mut queued);
+        } else {
+            workflow_ids.clear();
+        }
 
         // A queued run (API trigger / webhook / force deploy) runs before polling.
         if !queued.is_empty() && running_tasks.len() < project_max {
@@ -1261,11 +1356,17 @@ fn worker_loop(
 
         let cfg = shared.lock().expect("shared").config.clone();
         let paused = !project.is_enabled();
-        let webhook_only = project.effective_trigger_mode(&cfg.general) == TriggerMode::Webhook;
+        let mode = project.effective_trigger_mode(&cfg.general);
+        let webhook_only = mode == TriggerMode::Webhook;
+        if paused || mode == TriggerMode::Poll {
+            workflow_ids.clear();
+        }
         let interval = Duration::from_secs(project.poll_interval(&cfg.general).max(1));
         let at_capacity = running_tasks.len() >= project_max;
         if at_capacity
-            || ((paused || webhook_only || last_poll.elapsed() < interval) && queued.is_empty())
+            || ((paused || webhook_only || last_poll.elapsed() < interval)
+                && queued.is_empty()
+                && workflow_ids.is_empty())
         {
             let wait_ms = if running_tasks.is_empty() { 250 } else { 100 };
             match rx.recv_timeout(Duration::from_millis(wait_ms)) {
@@ -1278,7 +1379,9 @@ fn worker_loop(
                     want_reload = true;
                     continue;
                 }
+                Ok(Command::WorkflowRun { id }) => workflow_ids.push_back(id),
                 Ok(Command::CancelQueued) => {
+                    workflow_ids.clear();
                     discard_queued_triggers(&shared, &name, &mut queued);
                     continue;
                 }
@@ -1320,6 +1423,65 @@ fn worker_loop(
             }
             continue;
         }
+        if let Some(actions) = &project.github_actions {
+            let id = workflow_ids.pop_front();
+            let trigger = if id.is_some() {
+                Trigger::Webhook
+            } else {
+                last_poll = Instant::now();
+                Trigger::Poll
+            };
+            if !cfg.github_enabled_for(&project) {
+                continue;
+            }
+            let (Some(repo), Some(gh)) =
+                (resolve_github_repo(&project), github_client(&cfg, &name))
+            else {
+                continue;
+            };
+            let runs = match id {
+                Some(id) => gh
+                    .verified_action(&repo, actions, id)
+                    .map(|run| run.into_iter().collect()),
+                None => gh.poll_actions(&repo, actions),
+            };
+            match runs {
+                Err(e) => log::warn!("[{name}] Actions verification failed: {e:#}"),
+                Ok(runs) => {
+                    for run in runs {
+                        if shutdown.load(Ordering::SeqCst) || running_tasks.len() >= project_max {
+                            break;
+                        }
+                        let spec = RunSpec {
+                            sha: run.sha.clone(),
+                            git_ref: run.branch.clone(),
+                            trigger,
+                            pr: None,
+                            deploy_only: true,
+                            force_deploy: false,
+                            trigger_reason: Some(format!(
+                                "GitHub Actions {} run {}",
+                                actions.workflow, run.id
+                            )),
+                            action: Some(run),
+                        };
+                        spawn_spec_task(
+                            &shared,
+                            cfg.clone(),
+                            project.clone(),
+                            spec,
+                            &deploy_lock,
+                            &repo_git_lock,
+                            &shutdown,
+                            &mut running_tasks,
+                            None,
+                            Some((&repo, seen_cancel_gen)),
+                        );
+                    }
+                }
+            }
+            continue;
+        }
         last_poll = Instant::now();
 
         // 1. Poll the default watched branch.
@@ -1338,6 +1500,7 @@ fn worker_loop(
                 log::debug!("[{name}] {} unchanged", crate::model::short_sha(&sha));
             } else {
                 let spec = RunSpec {
+                    action: None,
                     sha,
                     trigger: Trigger::Poll,
                     git_ref: project.branch.clone(),
@@ -1385,6 +1548,7 @@ fn worker_loop(
                         &repo_git_lock,
                         &shutdown,
                         &mut running_tasks,
+                        None,
                         None,
                     );
                 }
@@ -1518,6 +1682,7 @@ fn handle_queued_trigger_with_slot(
     }
 
     let spec = RunSpec {
+        action: None,
         sha: target,
         trigger: q.trigger,
         git_ref,
@@ -1759,6 +1924,7 @@ fn poll_open_prs(
             pr.head_ref.clone()
         };
         let spec = RunSpec {
+            action: None,
             sha: pr.head_sha.clone(),
             trigger: Trigger::PullRequest,
             git_ref,
@@ -1812,6 +1978,7 @@ fn poll_open_prs(
                 repo_git_lock,
                 shutdown,
                 running_tasks,
+                None,
                 None,
             );
         }
@@ -1903,6 +2070,7 @@ fn poll_tags(
                 .unwrap_or_else(|_| remote_sha.clone())
         };
         let spec = RunSpec {
+            action: None,
             sha: commit_sha,
             trigger: Trigger::Tag,
             git_ref: tag_ref,
@@ -1974,6 +2142,7 @@ fn poll_tags(
                         log::warn!("[{proj_name}] persisting seen tags failed: {e}");
                     }
                 })),
+                None,
             );
         }
     }
@@ -2085,7 +2254,7 @@ fn is_strict_ancestor_locked(
     git::is_ancestor(repo_path, candidate_older, existing).unwrap_or(false)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn execute_spec(
     shared: &Arc<Mutex<Shared>>,
     cfg: &Config,
@@ -2402,7 +2571,31 @@ fn execute_spec_with_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Checkout, StepCfg, StepKind};
+    use crate::config::StepKind;
+    #[cfg(unix)]
+    use crate::config::{Checkout, StepCfg};
+
+    #[test]
+    fn action_claim_is_atomic_persistent_and_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = action_claim_path(dir.path(), "demo", "org/repo", 1, 2);
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| claim_action(&path).unwrap());
+            let b = scope.spawn(|| claim_action(&path).unwrap());
+            assert_ne!(a.join().unwrap(), b.join().unwrap());
+        });
+        assert!(!claim_action(&action_claim_path(dir.path(), "demo", "ORG/Repo", 1, 2)).unwrap());
+        for (project, repo, workflow, run) in [
+            ("other", "org/repo", 1, 2),
+            ("demo", "org/other", 1, 2),
+            ("demo", "org/repo", 3, 2),
+            ("demo", "org/repo", 1, 4),
+        ] {
+            assert!(
+                claim_action(&action_claim_path(dir.path(), project, repo, workflow, run)).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn webhook_pr_updates_track_the_new_head() {
@@ -2545,6 +2738,7 @@ mod tests {
             branch: "master".into(),
             enabled: None,
             github_repo: None,
+            github_actions: None,
             github_enabled: None,
             checkout: Checkout::None,
             poll_interval: None,
@@ -2592,6 +2786,7 @@ mod tests {
 
         // Force-deploy older commit (rollback): must NOT rewind last_sha on disk or in memory.
         let rollback_spec = RunSpec {
+            action: None,
             sha: old_sha.clone(),
             trigger: Trigger::ForceDeploy,
             git_ref: "master".into(),
@@ -2710,6 +2905,7 @@ mod tests {
             branch: "master".into(),
             enabled: None,
             github_repo: Some("teppyboy/demo".into()),
+            github_actions: None,
             github_enabled: None,
             checkout: Checkout::None,
             poll_interval: Some(0),
@@ -2748,6 +2944,9 @@ mod tests {
         let mut daemon = Daemon::new(cfg_path, cfg);
         daemon.reconcile();
 
+        // A workflow notification must not become a legacy branch trigger.
+        let tx = daemon.command_sender("demo").expect("worker sender");
+        tx.send(Command::WorkflowRun { id: 42 }).unwrap();
         // Wait longer than poll tick: webhook-only worker MUST NOT poll or auto-run.
         std::thread::sleep(Duration::from_millis(600));
         assert!(
@@ -2762,7 +2961,7 @@ mod tests {
         );
 
         // Now deliver an explicit webhook trigger: worker fetches and executes the run.
-        let tx = daemon.command_sender("demo").expect("worker sender");
+
         tx.send(Command::Trigger {
             sha: Some(sha1.clone()),
             force: false,
@@ -2863,6 +3062,7 @@ mod tests {
             branch: "master".into(),
             enabled: Some(false),
             github_repo: Some("teppyboy/demo".into()),
+            github_actions: None,
             github_enabled: None,
             checkout: Checkout::None,
             poll_interval: Some(1),
@@ -3020,6 +3220,7 @@ mod tests {
             branch: "master".into(),
             enabled: None,
             github_repo: None,
+            github_actions: None,
             github_enabled: None,
             checkout: Checkout::None,
             poll_interval: Some(1),
@@ -3220,6 +3421,7 @@ mod tests {
             enabled: None,
             github_repo: None,
             github_enabled: None,
+            github_actions: None,
             checkout,
             poll_interval: Some(0),
             trigger_mode: Some(TriggerMode::Webhook),
@@ -4013,6 +4215,7 @@ mod tests {
 
         // 1. Default-branch out-of-order completion: C2 finishes before C1 while upstream is C3.
         let spec_c1 = RunSpec {
+            action: None,
             sha: c1.clone(),
             trigger: Trigger::Poll,
             git_ref: "master".into(),
@@ -4022,6 +4225,7 @@ mod tests {
             trigger_reason: None,
         };
         let spec_c2 = RunSpec {
+            action: None,
             sha: c2.clone(),
             trigger: Trigger::Poll,
             git_ref: "master".into(),
@@ -4118,6 +4322,7 @@ mod tests {
             base_sha: c1.clone(),
         };
         let pr_spec_c1 = RunSpec {
+            action: None,
             sha: c1.clone(),
             trigger: Trigger::PullRequest,
             git_ref: "feat/pr-42".into(),
@@ -4127,6 +4332,7 @@ mod tests {
             trigger_reason: None,
         };
         let pr_spec_c2 = RunSpec {
+            action: None,
             sha: c2.clone(),
             trigger: Trigger::PullRequest,
             git_ref: "feat/pr-42".into(),

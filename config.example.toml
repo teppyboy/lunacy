@@ -212,6 +212,31 @@ run = "bash scripts/deploy-local.sh"
 timeout = 3600
 
 # ---------------------------------------------------------------------------
+# Optional: deploy named GitHub Actions artifacts instead of local CI.
+# Grant Actions and Contents read access. Subscribe to workflow_run for
+# signed webhooks, or use trigger_mode = "poll". Exact branch names only.
+# No [[project.ci]]; shell deploy only. LUNACY_CI_DIR aliases the artifact root.
+# [[project]]
+# name = "site"
+# repo_path = "/srv/site"
+# github_repo = "owner/site"
+# branch = "master"
+# checkout = "none"
+# trigger_mode = "both"
+#
+# [project.github_actions]
+# workflow = "build.yml"
+# artifacts = ["web", "manifest"]
+# deploy_refs = ["master"]
+#
+# [[project.deploy]]
+# kind = "shell"
+# run = '''
+# set -eu
+# test -s "$LUNACY_ARTIFACT_DIR/manifest/version.txt"
+# rsync -a --delete "$LUNACY_ARTIFACT_DIR/web/" /var/www/site/
+# '''
+
 # Lunacy (self-CI + rolling GitHub pre-release). Uncomment to let Lunacy test
 # itself in an isolated git worktree and publish Linux, Windows (via
 # cargo-xwin), and Web WASM artifacts to the `prerelease` GitHub release.

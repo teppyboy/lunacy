@@ -2,6 +2,7 @@
 //! config, git, act, the pipeline, and GitHub/Discord reporting.
 
 pub mod act;
+mod archive;
 pub mod config;
 pub mod configfile;
 pub mod deploy_check;

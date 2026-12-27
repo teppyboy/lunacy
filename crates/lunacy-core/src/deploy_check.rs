@@ -1024,6 +1024,7 @@ mod tests {
             branch: "master".into(),
             enabled: None,
             github_repo: None,
+            github_actions: None,
             github_enabled: None,
             checkout: Checkout::None,
             poll_interval: None,

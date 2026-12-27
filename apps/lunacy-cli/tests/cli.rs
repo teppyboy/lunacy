@@ -87,13 +87,13 @@ fn start() -> Daemon {
         .port();
     let project = |name: &str, run: &str| {
         format!(
-            "[[project]]\nname = \"{name}\"\nrepo_path = \"{}\"\nbranch = \"master\"\ncheckout = \"none\"\n\
+            "[[project]]\nname = \"{name}\"\nrepo_path = '{}'\nbranch = \"master\"\ncheckout = \"none\"\nshell = ['bash', '-c']\n\
              [[project.ci]]\nname = \"CI\"\nrun = \"{run}\"\ntimeout = 60\n",
             work.display()
         )
     };
     let config = format!(
-        "[general]\nstate_dir = \"{}\"\npoll_interval = 3600\ntrigger_mode = \"webhook\"\n\n\
+        "[general]\nstate_dir = '{}'\npoll_interval = 3600\ntrigger_mode = \"webhook\"\n\n\
          [server]\nlisten = \"127.0.0.1:{port}\"\ntoken = \"{TOKEN}\"\n\n{}{}{}",
         root.join("state").display(),
         project("ok", "echo building; echo done"),

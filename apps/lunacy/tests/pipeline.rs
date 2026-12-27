@@ -40,6 +40,7 @@ fn project(fx: &common::Fixture, state_dir: &std::path::Path, ci_run: &str) -> P
         enabled: None,
         github_repo: None,
         github_enabled: None,
+        github_actions: None,
         checkout: Checkout::None,
         poll_interval: None,
         trigger_mode: None,
@@ -71,7 +72,7 @@ fn project(fx: &common::Fixture, state_dir: &std::path::Path, ci_run: &str) -> P
         ],
         deploy: vec![shell_step(
             "Publish",
-            &format!("touch {}", deploy_marker.display()),
+            &format!("touch '{}'", deploy_marker.display()),
         )],
     }
 }
@@ -326,6 +327,7 @@ fn reporting_is_disabled_without_token_or_webhook() {
         enabled: None,
         github_repo: None,
         github_enabled: None,
+        github_actions: None,
         checkout: Checkout::None,
         poll_interval: None,
         trigger_mode: None,
@@ -847,6 +849,7 @@ fn pr_run_is_ci_only_uses_worktree_and_skips_deploy_github_check() {
         }),
         deploy_only: false,
         force_deploy: false,
+        action: None,
         trigger_reason: Some("Poll detected PR #42 update".into()),
     };
     let run = pipeline::run_pipeline_spec(&ctx, &p, &spec);
@@ -946,6 +949,7 @@ fn force_deploy_skips_ci_standalone_and_runs_act_when_ci_dir_referenced() {
         pr: None,
         deploy_only: true,
         force_deploy: true,
+        action: None,
         trigger_reason: Some("  Force\ndeploy\tnow  ".into()),
     };
     let run = pipeline::run_pipeline_spec(&ctx, &p, &spec);
@@ -1025,6 +1029,21 @@ fn force_deploy_skips_ci_standalone_and_runs_act_when_ci_dir_referenced() {
     assert_eq!(run2.steps[2].status, StepStatus::Success, "deploy ran");
     assert!(!ci_marker.exists());
     assert!(deploy_marker.is_file());
+
+    // The same fallback must never run when Actions is the artifact source.
+    std::fs::remove_file(&deploy_marker).unwrap();
+    p2.github_actions = Some(lunacy::config::GithubActionsCfg {
+        workflow: "build.yml".into(),
+        artifacts: vec!["web".into()],
+        deploy_refs: vec!["master".into()],
+    });
+    let rejected = pipeline::run_pipeline_spec(&ctx2, &p2, &spec);
+    assert_eq!(rejected.status, RunStatus::Error);
+    assert!(rejected
+        .steps
+        .iter()
+        .all(|s| s.status == StepStatus::Skipped));
+    assert!(!deploy_marker.exists());
 }
 
 #[cfg(unix)]
@@ -1084,6 +1103,7 @@ fn remote_tags_and_deploy_refs_gating() {
             pr: None,
             deploy_only: false,
             force_deploy: false,
+            action: None,
             trigger_reason: Some("Poll detected new commit on master".into()),
         },
     );
@@ -1106,6 +1126,7 @@ fn remote_tags_and_deploy_refs_gating() {
             pr: None,
             deploy_only: false,
             force_deploy: false,
+            action: None,
             trigger_reason: Some("Poll detected new tag v1.0.0".into()),
         },
     );
@@ -1234,6 +1255,7 @@ fn startup_emits_on_update_before_checkout_and_pr_base_sha_falls_back() {
         }),
         deploy_only: false,
         force_deploy: false,
+        action: None,
         trigger_reason: Some("Manual PR #55 trigger".into()),
     };
     let pr_run = pipeline::run_pipeline_spec(&ctx2, &p2, &pr_spec);

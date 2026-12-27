@@ -1,5 +1,8 @@
 //! GitHub reporting: commit statuses (PAT) and check runs (GitHub App).
 
+mod actions;
+pub use actions::ActionsRun;
+
 use crate::config::{GithubCfg, GithubMode, MASK};
 use crate::github_app::{
     self, parse_installation_id, parse_token_response, InstallationTokenCache,
@@ -233,7 +236,18 @@ impl Github {
             }
         }
 
+        let auth = url.ends_with("/installation") || url.ends_with("/access_tokens");
         let response = match (method, body) {
+            ("GET", _) if auth => authorize(self.agent.get(url), bearer)
+                .config()
+                .max_redirects(0)
+                .build()
+                .call(),
+            ("POST", Some(b)) if auth => authorize(self.agent.post(url), bearer)
+                .config()
+                .max_redirects(0)
+                .build()
+                .send_json(&b),
             ("GET", _) => authorize(self.agent.get(url), bearer).call(),
             ("POST", Some(b)) => authorize(self.agent.post(url), bearer).send_json(&b),
             ("POST", None) => authorize(self.agent.post(url), bearer).send(""),
@@ -243,10 +257,14 @@ impl Github {
         };
         let mut response = match response {
             Ok(r) => r,
+            Err(_) if auth => anyhow::bail!("GitHub App authentication request failed"),
             // With `http_status_as_error(false)` this should not happen.
             Err(e) => anyhow::bail!("GitHub {method} {url} failed: {e}"),
         };
         let status = response.status().as_u16();
+        if auth && !(200..300).contains(&status) {
+            anyhow::bail!("GitHub App authentication returned HTTP {status}");
+        }
         let text = response.body_mut().read_to_string().unwrap_or_default();
         if !(200..300).contains(&status) {
             anyhow::bail!(

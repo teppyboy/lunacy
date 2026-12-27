@@ -159,6 +159,7 @@ fn project(root: &std::path::Path) -> ProjectCfg {
         branch: "master".into(),
         enabled: None,
         github_repo: Some("teppyboy/demo".into()),
+        github_actions: None,
         github_enabled: None,
         checkout: Checkout::None,
         poll_interval: None,
@@ -1169,6 +1170,98 @@ fn cache_clear_endpoints_remove_disk_caches() {
         unrelated_dir.join("note.txt").is_file(),
         "unrelated sibling directory must remain"
     );
+}
+
+#[test]
+fn actions_only_dispatches_signed_eligible_workflow_runs() {
+    use serde_json::json;
+    let s = start("tok");
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.commands.lock().unwrap().insert("demo".into(), tx);
+    s.shared.lock().unwrap().config.github = Some(lunacy::config::GithubCfg {
+        mode: None,
+        token: None,
+        token_file: None,
+        api_url: None,
+        webhook_secret: Some("hook".into()),
+        webhook_secret_file: None,
+        app: None,
+    });
+    let send = |event: &str, payload: &serde_json::Value| {
+        let body = payload.to_string();
+        let sig = api::signature_header("hook", body.as_bytes());
+        let r = request_with_headers(
+            s.port,
+            "POST",
+            "/api/github/webhook",
+            None,
+            &[("X-GitHub-Event", event), ("X-Hub-Signature-256", &sig)],
+            Some(&body),
+        );
+        assert_eq!(r.status, 202, "{}", r.body);
+        json(&r.body)["queued"].as_bool().unwrap()
+    };
+    let repo = json!({"full_name":"TeppyBoy/Demo"});
+    let payload = json!({"action":"completed","repository":repo,"workflow_run":{
+        "id":42,"run_attempt":1,"event":"push","status":"completed","conclusion":"success",
+        "path":".github/workflows/build.yml","head_branch":"master","head_repository":repo,
+        "head_sha":"a".repeat(40),"workflow_id":123
+    }});
+    assert!(!send("workflow_run", &payload)); // Legacy project
+    {
+        let mut shared = s.shared.lock().unwrap();
+        let p = &mut shared.config.projects[0];
+        p.ci.clear();
+        p.deploy = vec![shell_step("deploy", "true")];
+        p.github_actions = Some(lunacy::config::GithubActionsCfg {
+            workflow: "build.yml".into(),
+            artifacts: vec!["dist".into()],
+            deploy_refs: vec!["master".into()],
+        });
+    }
+    assert!(send("workflow_run", &payload));
+    assert!(matches!(rx.try_recv(), Ok(Command::WorkflowRun { id: 42 })));
+    for (field, value) in [
+        ("event", json!("pull_request")),
+        ("run_attempt", json!(2)),
+        ("status", json!("queued")),
+        ("conclusion", json!("failure")),
+        ("head_branch", json!("Master")),
+        ("path", json!(".github/workflows/other.yml")),
+        ("head_repository", json!({"full_name":"fork/demo"})),
+    ] {
+        let mut bad = payload.clone();
+        bad["workflow_run"][field] = value;
+        assert!(!send("workflow_run", &bad), "{field}");
+    }
+    assert!(!send(
+        "push",
+        &json!({"repository":repo,"ref":"refs/heads/master","after":"a".repeat(40)})
+    ));
+    assert!(!send(
+        "check_run",
+        &json!({"repository":repo,"action":"rerequested","check_run":{"head_sha":"a".repeat(40)}})
+    ));
+    let mut run = lunacy::model::Run::new(
+        "demo",
+        &"a".repeat(40),
+        "legacy".into(),
+        lunacy::model::Trigger::Manual,
+        vec![],
+    );
+    run.id = "demo-1001-aaaaaaa".into();
+    run.status = lunacy::model::RunStatus::Failure;
+    lunacy::model::persist_run(&s.state_dir, &run).unwrap();
+    for path in [
+        "/api/projects/demo/trigger",
+        "/api/projects/demo/deploy",
+        "/api/runs/demo-1001-aaaaaaa/deploy",
+        "/api/runs/demo-1001-aaaaaaa/retry",
+    ] {
+        let r = request(s.port, "POST", path, Some("tok"), None);
+        assert_eq!(r.status, 409, "{path}: {}", r.body);
+    }
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]

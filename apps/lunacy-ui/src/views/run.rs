@@ -363,6 +363,18 @@ fn header_shell(k: &Kit, hair: f32, compact: bool) -> El {
         .border_sides([0.0, 0.0, theme::SECTION_BORDER, 0.0], k.c.border_strong)
 }
 
+fn failure_label(run: &Run) -> &'static str {
+    let failed = run.steps.iter().find(|step| {
+        run.failed_step.as_deref() == Some(step.name.as_str())
+            && matches!(step.status, StepStatus::Failure | StepStatus::Timeout)
+    });
+    match failed.map(|step| step.phase) {
+        Some(Phase::Ci) => "CI failed at",
+        Some(Phase::Deploy) => "Deploy failed at",
+        None => "failed at",
+    }
+}
+
 fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32) -> El {
     let _ = hair;
     let host = s.system.as_ref().map(|x| x.os.clone());
@@ -607,7 +619,11 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
                         row()
                             .gap(6.0)
                             .center_y()
-                            .child(text("failed at").font(k.ty.small).color(k.c.text_faint))
+                            .child(
+                                text(failure_label(run))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint),
+                            )
                             .child(widgets::pill(k, step, theme::status(k).failure))
                     })),
             )
@@ -723,7 +739,11 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
                     row()
                         .gap(6.0)
                         .center_y()
-                        .child(text("failed at").font(k.ty.small).color(k.c.text_faint))
+                        .child(
+                            text(failure_label(run))
+                                .font(k.ty.small)
+                                .color(k.c.text_faint),
+                        )
                         .child(widgets::pill(k, step, theme::status(k).failure))
                 })),
         )
@@ -1746,6 +1766,25 @@ fn _icon_type(_: &'static Icon) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_trigger_is_not_the_failed_phase() {
+        let mut run = Run {
+            trigger: Some("poll".into()),
+            failed_step: Some("Release checks".into()),
+            steps: vec![Step {
+                name: "Release checks".into(),
+                status: StepStatus::Failure,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(failure_label(&run), "CI failed at");
+        run.steps[0].phase = Phase::Deploy;
+        assert_eq!(failure_label(&run), "Deploy failed at");
+        run.steps.clear();
+        assert_eq!(failure_label(&run), "failed at");
+    }
 
     fn sub(job: &str, job_id: &str, name: &str, status: StepStatus) -> Substep {
         Substep {

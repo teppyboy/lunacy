@@ -2044,12 +2044,18 @@ fn handle_webhook(state: &Arc<ApiState>, headers: &HeaderMap, body_bytes: &[u8])
             if let (Some(repo), Some(run)) = (
                 full_name.as_deref(),
                 payload.workflow_run.filter(|run| {
-                    payload.action.as_deref() == Some("completed")
-                        && run.id != 0
+                    run.id != 0
                         && run.run_attempt == Some(1)
                         && run.event == "push"
-                        && run.status == "completed"
-                        && run.conclusion.as_deref() == Some("success")
+                        && match payload.action.as_deref() {
+                            Some("requested" | "in_progress") => {
+                                run.status != "completed" && run.conclusion.is_none()
+                            }
+                            Some("completed") => {
+                                run.status == "completed" && run.conclusion.is_some()
+                            }
+                            _ => false,
+                        }
                 }),
             ) {
                 let shared = state.shared.lock().expect("shared");

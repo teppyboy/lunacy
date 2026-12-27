@@ -1477,11 +1477,23 @@ fn actions_only_dispatches_signed_eligible_workflow_runs() {
     }
     assert!(send("workflow_run", &payload));
     assert!(matches!(rx.try_recv(), Ok(Command::WorkflowRun { id: 42 })));
+    for (action, status, conclusion) in [
+        ("requested", "queued", None),
+        ("in_progress", "in_progress", None),
+        ("completed", "completed", Some("failure")),
+        ("completed", "completed", Some("cancelled")),
+    ] {
+        let mut update = payload.clone();
+        update["action"] = json!(action);
+        update["workflow_run"]["status"] = json!(status);
+        update["workflow_run"]["conclusion"] = json!(conclusion);
+        assert!(send("workflow_run", &update));
+        assert!(matches!(rx.try_recv(), Ok(Command::WorkflowRun { id: 42 })));
+    }
     for (field, value) in [
         ("event", json!("pull_request")),
         ("run_attempt", json!(2)),
         ("status", json!("queued")),
-        ("conclusion", json!("failure")),
         ("head_branch", json!("Master")),
         ("path", json!(".github/workflows/other.yml")),
         ("head_repository", json!({"full_name":"fork/demo"})),

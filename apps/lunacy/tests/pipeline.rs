@@ -897,11 +897,11 @@ fn pr_run_is_ci_only_uses_worktree_and_skips_deploy_github_check() {
     // GitHub received CI context statuses, NEVER deploy context!
     let contexts = recorded_contexts.lock().unwrap();
     assert!(
-        contexts.iter().any(|c| c == "lunacy/ci"),
+        contexts.iter().any(|c| c == "Lunacy / CI"),
         "expected CI status: {contexts:?}"
     );
     assert!(
-        !contexts.iter().any(|c| c == "lunacy/deploy"),
+        !contexts.iter().any(|c| c == "Lunacy / Deploy"),
         "PR run must NOT post deploy status: {contexts:?}"
     );
 }

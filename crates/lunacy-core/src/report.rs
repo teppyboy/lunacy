@@ -1,7 +1,7 @@
 //! GitHub reporting: commit statuses (PAT) and check runs (GitHub App).
 
 mod actions;
-pub use actions::ActionsRun;
+pub use actions::{ActionsRun, WorkflowUpdate};
 
 use crate::config::{GithubCfg, GithubMode, MASK};
 use crate::github_app::{
@@ -594,6 +594,78 @@ pub struct PhaseReporter {
     pub state_dir: PathBuf,
 }
 
+/// Per-pipeline child checks. Keep phase checks for branch protection and rerun actions.
+#[derive(Default)]
+pub(crate) struct StepChecks(Vec<(usize, u64, StepStatus)>);
+
+impl StepChecks {
+    pub fn queue(&mut self, gh: &Github, phase: &PhaseReporter, run: &Run) {
+        if !matches!(gh.mode, GithubMode::Checks) {
+            return;
+        }
+        for (index, step) in run
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.phase == phase.phase)
+        {
+            // Keep legacy required checks intact, but give their children the new display names.
+            let prefix = match phase.context.as_str() {
+                "lunacy/ci" => "Lunacy / CI",
+                "lunacy/deploy" => "Lunacy / Deploy",
+                custom => custom,
+            };
+            let name = format!("{prefix} / {}", step.name);
+            let mut body = json!({"name":truncate_chars(&name,255),"head_sha":phase.sha,"external_id":phase.run_id,"status":"queued"});
+            if let Some(url) = &phase.details_url {
+                body["details_url"] = json!(url);
+            }
+            let result = gh
+                .bearer(&phase.repo)
+                .and_then(|token| {
+                    gh.request_json(
+                        "POST",
+                        &format!("{}/repos/{}/check-runs", gh.api_url, phase.repo),
+                        Some(&token),
+                        Some(body),
+                    )
+                })
+                .and_then(|v| v["id"].as_u64().context("missing step check ID"));
+            match result {
+                Ok(id) => self.0.push((index, id, StepStatus::Pending)),
+                Err(err) => log::warn!("cannot create GitHub check for {name}: {err}"),
+            }
+        }
+    }
+
+    pub fn sync(&mut self, gh: &Github, repo: &str, run: &Run) {
+        for (index, id, last) in &mut self.0 {
+            let step = &run.steps[*index];
+            if step.status == *last {
+                continue;
+            }
+            let conclusion = match step.status {
+                StepStatus::Pending => continue,
+                StepStatus::Running => None,
+                StepStatus::Success => Some("success"),
+                StepStatus::Failure => Some("failure"),
+                StepStatus::Timeout => Some("timed_out"),
+                StepStatus::Skipped => Some("skipped"),
+                StepStatus::Cancelled => Some("cancelled"),
+            };
+            let body = if let Some(result) = conclusion {
+                json!({"status":"completed","conclusion":result,"completed_at":iso8601_now()})
+            } else {
+                json!({"status":"in_progress","started_at":iso8601_now()})
+            };
+            match gh.update_check(repo, *id, body) {
+                Ok(_) => *last = step.status,
+                Err(err) => log::warn!("cannot update GitHub step check {id}: {err}"),
+            }
+        }
+    }
+}
+
 /// A live check run, if one was created.
 #[derive(Debug, Clone)]
 pub struct CheckHandle {
@@ -791,6 +863,92 @@ mod tests {
         let mut run = Run::new("p", "0123456789abcdef", "subj".into(), Trigger::Poll, steps);
         run.finished_at = Some(run.started_at + 90);
         run
+    }
+
+    #[test]
+    fn step_checks_track_each_job_independently() {
+        let mut run = run_with(vec![
+            step(Phase::Ci, "Lint", StepStatus::Pending),
+            step(Phase::Ci, "Test", StepStatus::Pending),
+            step(Phase::Deploy, "Publish", StepStatus::Pending),
+        ]);
+        let listener = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut gh = Github::new(&GithubCfg {
+            mode: Some(GithubMode::Status),
+            token: Some("test".into()),
+            token_file: None,
+            api_url: Some(format!("http://{}", listener.server_addr())),
+            webhook_secret: None,
+            webhook_secret_file: None,
+            app: None,
+        })
+        .unwrap();
+        let report = PhaseReporter {
+            repo: "org/demo".into(),
+            sha: run.sha.clone(),
+            context: "lunacy/ci".into(),
+            phase: Phase::Ci,
+            run_id: run.id.clone(),
+            details_url: None,
+            state_dir: PathBuf::new(),
+        };
+        let mut checks = StepChecks::default();
+        checks.queue(&gh, &report, &run);
+        assert!(checks.0.is_empty());
+        gh.mode = GithubMode::Checks;
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            while let Some(mut req) = listener.recv_timeout(Duration::from_secs(2)).unwrap() {
+                let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+                requests.push((req.url().to_owned(), body));
+                req.respond(tiny_http::Response::from_string(
+                    json!({"id":requests.len()}).to_string(),
+                ))
+                .unwrap();
+                if requests.len() == 7 {
+                    break;
+                }
+            }
+            requests
+        });
+        checks.queue(&gh, &report, &run);
+        checks.queue(
+            &gh,
+            &PhaseReporter {
+                phase: Phase::Deploy,
+                context: "Lunacy / Deploy".into(),
+                ..report
+            },
+            &run,
+        );
+        for (n, state) in [
+            (0, StepStatus::Running),
+            (0, StepStatus::Success),
+            (1, StepStatus::Failure),
+            (2, StepStatus::Skipped),
+        ] {
+            run.steps[n].status = state;
+            checks.sync(&gh, "org/demo", &run);
+            checks.sync(&gh, "org/demo", &run);
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 7);
+        for (i, name) in [
+            "Lunacy / CI / Lint",
+            "Lunacy / CI / Test",
+            "Lunacy / Deploy / Publish",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(requests[i].1["name"], *name);
+            assert_eq!(requests[i].1["status"], "queued");
+        }
+        assert_eq!(requests[3].1["status"], "in_progress");
+        for (i, result) in ["success", "failure", "skipped"].iter().enumerate() {
+            assert!(requests[i + 4].0.contains(&format!("check-runs/{}", i + 1)));
+            assert_eq!(requests[i + 4].1["conclusion"], *result);
+        }
     }
 
     #[test]
@@ -1130,7 +1288,7 @@ mod tests {
         let deploy_rep = PhaseReporter {
             repo: "owner/repo".into(),
             sha: fail_deploy_run.sha.clone(),
-            context: "lunacy/deploy".into(),
+            context: "Lunacy / Deploy".into(),
             phase: Phase::Deploy,
             run_id: fail_deploy_run.id.clone(),
             details_url: None,
@@ -1143,7 +1301,7 @@ mod tests {
         let ci_rep = PhaseReporter {
             repo: "owner/repo".into(),
             sha: ok_ci_run.sha.clone(),
-            context: "lunacy/ci".into(),
+            context: "Lunacy / CI".into(),
             phase: Phase::Ci,
             run_id: ok_ci_run.id.clone(),
             details_url: None,

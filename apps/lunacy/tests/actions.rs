@@ -38,6 +38,10 @@ fn exercise(rerun: bool) {
     zip.write_all(b"hello").unwrap();
     let archive = zip.finish().unwrap().into_inner();
     let mut run = json!({"id":42,"workflow_id":7,"head_sha":sha,"head_branch":"master","event":"push","status":"completed","conclusion":"success","run_attempt":1,"path":".github/workflows/build.yml","repository":{"id":1,"full_name":"org/demo"},"head_repository":{"id":1,"full_name":"org/demo"}});
+    run["created_at"] = json!("2026-12-27T17:20:11Z");
+    run["head_commit"] = json!({"message":"first\nmore"});
+    let completed = Arc::new(AtomicBool::new(false));
+    let release = completed.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let done = stop.clone();
     let server = std::thread::spawn(move || {
@@ -45,6 +49,13 @@ fn exercise(rerun: bool) {
             let Some(req) = api.recv_timeout(Duration::from_millis(50)).unwrap() else {
                 continue;
             };
+            if !release.load(Ordering::SeqCst) {
+                run["status"] = json!("in_progress");
+                run["conclusion"] = json!(null);
+            } else {
+                run["status"] = json!("completed");
+                run["conclusion"] = json!("success");
+            }
             let path = req.url().split('?').next().unwrap();
             let body = match path {
                 "/repos/org/demo/branches/master" => json!({"commit":{"sha":sha}}),
@@ -96,6 +107,21 @@ run='test "$LUNACY_CI_DIR" = "$LUNACY_ARTIFACT_DIR" && cat "$LUNACY_ARTIFACT_DIR
     for start in 0..2 {
         let mut daemon = Daemon::new(path.clone(), Config::load(&path).unwrap());
         daemon.reconcile();
+        if start == 0 {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(row) = list_runs(state.path(), "demo", 5).first() {
+                    assert_eq!(row.status, RunStatus::InProgress);
+                    assert_eq!(row.subject, "first");
+                    assert!(row.id.ends_with("-gh-42"));
+                    assert!(!fx.work.join("deployed").exists());
+                    break;
+                }
+                assert!(Instant::now() < deadline, "poll missed CI in progress");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            completed.store(true, Ordering::SeqCst);
+        }
         daemon
             .command_sender("demo")
             .unwrap()

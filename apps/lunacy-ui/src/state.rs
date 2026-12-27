@@ -1982,6 +1982,18 @@ impl State {
                     changed
                 }
                 ServerMsg::RunUpdated { run } => {
+                    if matches!(&self.view, View::Project { name } if name == &run.project) {
+                        if self.runs_loading || self.runs_for.as_deref() != Some(&run.project) {
+                            self.request_runs(&run.project);
+                        } else {
+                            self.runs.retain(|r| r.id != run.id);
+                            let index =
+                                self.runs.partition_point(|r| r.started_at > run.started_at);
+                            self.runs.insert(index, *run);
+                            self.runs.truncate(50);
+                        }
+                        return true;
+                    }
                     if !matches!(&self.view, View::Run { id } if id == &run.id) {
                         return false;
                     }
@@ -2653,7 +2665,8 @@ impl State {
             }
             Call::ForceDeployProject { name } | Call::ForceDeployRun { id: name } => {
                 self.force_deploying = None;
-                if matches!(failure, Failure::Api { status: 409, .. }) {
+                if matches!(&failure, Failure::Api { status: 409, message, .. } if message.to_ascii_lowercase().contains("already running"))
+                {
                     toast = Some((
                         ToastKind::Info,
                         "Already running".into(),
@@ -4680,6 +4693,44 @@ mod tests {
         assert!(s.handle_ws_event(gen, WsEvent::Unauthorized, &mut tx));
         assert_eq!(s.link, Link::Unauthorized);
         assert!(s.ws_disabled_until_reconnect);
+    }
+
+    #[test]
+    fn actions_history_upserts_and_force_deploy_reports_conflict() {
+        use crate::model::{Run, RunStatus};
+        use crate::ws::{ServerMsg, WsEvent};
+        let mut s = State::new(Conn::default());
+        let mut tx = Tx::default();
+        s.view = View::Project { name: "app".into() };
+        s.runs_for = Some("app".into());
+        for status in [RunStatus::Queued, RunStatus::InProgress, RunStatus::Failure] {
+            let run = Run {
+                id: "app-gh-123".into(),
+                project: "app".into(),
+                status,
+                trigger_reason: Some("GitHub Actions build".into()),
+                ..Default::default()
+            };
+            assert!(s.handle_ws_event(
+                s.ws.generation(),
+                WsEvent::Message(ServerMsg::RunUpdated { run: Box::new(run) }),
+                &mut tx
+            ));
+            assert_eq!(s.runs.len(), 1);
+            assert_eq!(s.runs[0].status, status);
+        }
+        s.fail(
+            Call::ForceDeployProject { name: "app".into() },
+            Failure::Api {
+                status: 409,
+                message: "CI has not succeeded".into(),
+                field: None,
+            },
+            &mut tx,
+        );
+        let toast = s.toasts.last().unwrap();
+        assert_eq!(toast.title, "Force deploy failed");
+        assert!(toast.body.contains("CI has not succeeded"));
     }
 
     #[test]

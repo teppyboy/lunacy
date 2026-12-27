@@ -752,11 +752,11 @@ impl Default for Contexts {
 }
 
 fn default_ci_context() -> String {
-    "lunacy/ci".to_string()
+    "Lunacy / CI".to_string()
 }
 
 fn default_deploy_context() -> String {
-    "lunacy/deploy".to_string()
+    "Lunacy / Deploy".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1820,6 +1820,16 @@ chekout = "worktree"
         for (url, want) in cases {
             assert_eq!(repo_from_remote(url).as_deref(), want, "url {url}");
         }
+    }
+
+    #[test]
+    fn github_context_defaults_and_overrides() {
+        let defaults = Contexts::default();
+        assert_eq!(defaults.ci, "Lunacy / CI");
+        assert_eq!(defaults.deploy, "Lunacy / Deploy");
+        let custom: Contexts = toml::from_str("ci = 'required-check'").unwrap();
+        assert_eq!(custom.ci, "required-check");
+        assert_eq!(custom.deploy, defaults.deploy);
     }
 
     #[test]

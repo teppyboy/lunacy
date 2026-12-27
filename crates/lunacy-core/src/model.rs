@@ -41,6 +41,9 @@ pub fn now_iso() -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RunStatus {
+    Queued,
+    #[serde(rename = "in_progress")]
+    InProgress,
     Running,
     Success,
     Failure,
@@ -50,7 +53,10 @@ pub enum RunStatus {
 
 impl RunStatus {
     pub fn is_final(self) -> bool {
-        !matches!(self, RunStatus::Running)
+        !matches!(
+            self,
+            RunStatus::Running | RunStatus::Queued | RunStatus::InProgress
+        )
     }
 
     pub fn is_running(self) -> bool {
@@ -238,6 +244,8 @@ impl Run {
 
     pub fn status_label(&self) -> &'static str {
         match self.status {
+            RunStatus::Queued => "queued",
+            RunStatus::InProgress => "in_progress",
             RunStatus::Running => "running",
             RunStatus::Success => "success",
             RunStatus::Failure => "failure",

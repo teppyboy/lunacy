@@ -82,7 +82,7 @@ secrets or paths printed by tools. Leave logs private if you cannot guarantee th
   "project": "lunarum",
   "sha": "abc...",
   "subject": "feat: something",        // commit subject, may be ""
-  "status": "running" | "success" | "failure" | "error" | "cancelled",
+  "status": "queued" | "in_progress" | "running" | "success" | "failure" | "error" | "cancelled",
   "started_at": 1764067200,
   "finished_at": 1764067290,           // null while running
   "failed_step": "Test" | null,
@@ -193,6 +193,8 @@ Real-time updates for projects, runs, live step logs, config reloads, and incomi
 
 ### Client → Server frames
 - `{"type": "auth", "token": "..."}`
+For GitHub Actions projects, `queued` and `in_progress` track remote CI without reserving a local worker. Operators receive `run_updated` for these workflow rows even without a run subscription. The same ID follows a successful current-head workflow into local deployment (`running`). Earlier successful commits can appear with a deploy skip reason.
+
 - `{"type": "subscribe_run", "run_id": "..."}` — subscribes to live `run_updated` events for `run_id` and immediately sends `run_updated` if found, or `run_not_found` otherwise.
 - `{"type": "unsubscribe_run"}`
 - `{"type": "subscribe_log", "run_id": "...", "step": 0, "tail": 400}` (`tail` optional; full snapshots are capped to the trailing 8 MiB) — sends `log_snapshot` and streams live `log_chunk` frames for `(run_id, step)`.

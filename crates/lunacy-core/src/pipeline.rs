@@ -306,6 +306,18 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
         .chain(project.deploy.iter().map(|s| new_step(Phase::Deploy, s)))
         .collect();
     let mut run = Run::new(&project.name, sha, subject, spec.trigger, steps);
+    if let Some(action) = &spec.action {
+        run.id = action.history_id(&project.name);
+        if action.created_at > 0 {
+            run.started_at = action.created_at;
+        }
+        if let Some(previous) = crate::model::find_run(ctx.state_dir, &project.name, &run.id) {
+            if run.subject.is_empty() {
+                run.subject = previous.subject;
+            }
+            run.trigger = previous.trigger;
+        }
+    }
     run.trigger_reason = crate::model::sanitize_trigger_reason(spec.trigger_reason.as_deref());
     if !spec.git_ref.is_empty() {
         run.git_ref = Some(spec.git_ref.clone());
@@ -318,6 +330,12 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
         run.pr_base_ref = Some(pr.base_ref.clone());
     }
     let repo = project.github_repo.clone().or_else(|| derive_repo(project));
+    if let (Some(action), Some(repo)) = (&spec.action, &repo) {
+        run.github_url = Some(format!(
+            "https://github.com/{repo}/actions/runs/{}",
+            action.id
+        ));
+    }
     (ctx.on_update)(&run);
     persist(ctx, &run);
 
@@ -390,7 +408,29 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
     let mut ci_dir: Option<PathBuf> = None;
 
     let needs_ci_dir = spec.deploy_only && deploy_needs_ci_dir(project, ctx.os);
-    let ci_ok = if source.is_some() || (spec.deploy_only && !needs_ci_dir) {
+    let allow_deploy = source.is_some()
+        || spec.force_deploy
+        || crate::config::matches_deploy_ref(project, &spec.git_ref, spec.pr.is_some());
+
+    let skip_ci = source.is_some() || (spec.deploy_only && !needs_ci_dir);
+    let mut step_checks = crate::report::StepChecks::default();
+    let target = ctx
+        .github
+        .zip(repo.as_deref())
+        .filter(|_| ctx.cfg.github_enabled_for(project));
+    if let Some((gh, repo)) = target {
+        for (phase, enabled) in [(Phase::Ci, !skip_ci), (Phase::Deploy, allow_deploy)] {
+            if enabled {
+                step_checks.queue(gh, &reporter_for(ctx, project, &run, phase, repo), &run);
+            }
+        }
+    }
+    let mut sync_checks = |run: &Run| {
+        if let Some((gh, repo)) = target {
+            step_checks.sync(gh, repo, run);
+        }
+    };
+    let ci_ok = if skip_ci {
         for step in run.steps.iter_mut().filter(|s| s.phase == Phase::Ci) {
             step.status = StepStatus::Skipped;
         }
@@ -415,6 +455,7 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
             &mut ci_dir,
             &throttle,
             &ci_check,
+            &mut sync_checks,
             repo.as_deref(),
             pipeline_deadline,
             needs_ci_dir,
@@ -424,10 +465,6 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
         run.github_url = ci_check.as_ref().and_then(|c| c.url.clone());
         ok
     };
-
-    let allow_deploy = source.is_some()
-        || spec.force_deploy
-        || crate::config::matches_deploy_ref(project, &spec.git_ref, spec.pr.is_some());
 
     if !project.deploy.is_empty() {
         if !allow_deploy {
@@ -478,6 +515,7 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
                                 &mut ci_dir,
                                 &throttle,
                                 &deploy_check,
+                                &mut sync_checks,
                                 repo.as_deref(),
                                 pipeline_deadline,
                                 false,
@@ -548,6 +586,7 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
         }
     }
 
+    sync_checks(&run);
     drop(checkout);
     cleanup_ci_dir(ctx.state_dir, &run.id);
     finish(ctx, &mut run, repo.as_deref(), discord.as_ref());
@@ -594,6 +633,7 @@ fn run_steps(
     ci_dir: &mut Option<PathBuf>,
     throttle: &Throttle,
     check: &Option<CheckHandle>,
+    sync_checks: &mut impl FnMut(&Run),
     repo: Option<&str>,
     pipeline_deadline: Option<Instant>,
     only_act: bool,
@@ -602,7 +642,10 @@ fn run_steps(
         Phase::Ci => project.ci.clone(),
         Phase::Deploy => project.deploy.clone(),
     };
-    let total = steps.len();
+    let mut notify = |run: &Run, i: usize| {
+        sync_checks(run);
+        publish(ctx, project, run, check, throttle, phase, i, repo);
+    };
     let mut ok = true;
 
     for (i, step_cfg) in steps.iter().enumerate() {
@@ -617,7 +660,7 @@ fn run_steps(
                     set_step(run, pos, StepStatus::Skipped, None, None);
                 }
             }
-            publish(ctx, project, run, check, throttle, i, total, repo);
+            notify(run, i);
             return false;
         }
 
@@ -629,7 +672,7 @@ fn run_steps(
                 phase.as_str(),
                 step_cfg.name
             );
-            publish(ctx, project, run, check, throttle, i, total, repo);
+            notify(run, i);
             continue;
         }
 
@@ -642,7 +685,7 @@ fn run_steps(
                 step_cfg.name,
                 ctx.os.as_str()
             );
-            publish(ctx, project, run, check, throttle, i, total, repo);
+            notify(run, i);
             continue;
         }
 
@@ -677,7 +720,7 @@ fn run_steps(
                             set_step(run, pos, StepStatus::Skipped, None, None);
                         }
                     }
-                    publish(ctx, project, run, check, throttle, i, total, repo);
+                    notify(run, i);
                     break;
                 }
                 step_timeout.min(remaining)
@@ -686,7 +729,7 @@ fn run_steps(
         };
 
         set_step(run, index, StepStatus::Running, None, None);
-        publish(ctx, project, run, check, throttle, i, total, repo);
+        notify(run, i);
         let started = Instant::now();
 
         let outcome = match step_cfg.kind {
@@ -749,7 +792,7 @@ fn run_steps(
             status.label(),
             duration_ms
         );
-        publish(ctx, project, run, check, throttle, i, total, repo);
+        notify(run, i);
 
         if !status.is_ok() {
             ok = false;
@@ -764,6 +807,7 @@ fn run_steps(
             break;
         }
     }
+    sync_checks(run);
     ok
 }
 
@@ -788,8 +832,8 @@ fn publish(
     run: &Run,
     check: &Option<CheckHandle>,
     throttle: &Throttle,
+    phase: Phase,
     index: usize,
-    total: usize,
     repo: Option<&str>,
 ) {
     (ctx.on_update)(run);
@@ -805,12 +849,12 @@ fn publish(
     if !throttle.allows(true) {
         return;
     }
-    let phase = run.steps.get(index).map(|s| s.phase).unwrap_or(Phase::Ci);
-    let name = run
-        .steps
-        .get(index)
-        .map(|s| s.name.as_str())
-        .unwrap_or_default();
+    let steps = match phase {
+        Phase::Ci => &project.ci,
+        Phase::Deploy => &project.deploy,
+    };
+    let total = steps.len();
+    let name = &steps[index].name;
     let label = match phase {
         Phase::Ci => "CI",
         Phase::Deploy => "Deploy",
@@ -1710,7 +1754,7 @@ fn finish(
             RunStatus::Failure => "failed",
             RunStatus::Error => "errored",
             RunStatus::Cancelled => "cancelled",
-            RunStatus::Running => "still running",
+            RunStatus::Running | RunStatus::Queued | RunStatus::InProgress => "still running",
         },
         run.duration_secs()
     );
@@ -1981,6 +2025,7 @@ mod tests {
             action: Some(crate::report::ActionsRun {
                 id: 1,
                 workflow_id: 2,
+                created_at: 1,
                 sha: run.sha.clone(),
                 branch: project.branch.clone(),
             }),

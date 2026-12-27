@@ -857,7 +857,7 @@ async fn handle_socket(
                         }
                     }
                     Ok(WsBroadcast::RunUpdated(run)) => {
-                        if sub_run_id.as_deref() == Some(run.id.as_str())
+                        if (sub_run_id.as_deref() == Some(run.id.as_str()) || run.id.contains("-gh-"))
                             && send_json(&mut sink, &json!({
                                 "type": "run_updated",
                                 "run": api::run_json(&run),

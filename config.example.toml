@@ -103,6 +103,8 @@ remote = "origin"
 branch = "master"
 # enabled = true         # set to false to pause automatic polling and webhooks (manual triggers still work)
 github_repo = "teppyboy/lunarum"
+# Keep explicit names if branch protection requires a particular check.
+# contexts = { ci = "Lunacy / CI", deploy = "Lunacy / Deploy" }
 # github_enabled = true  # set to false to suppress GitHub status/check reporting for this project
 # The deploy script publishes into the live checkout and recreates the web
 # container from it, so it must run in repo_path itself. CI runs in act's own

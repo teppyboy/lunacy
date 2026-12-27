@@ -1964,16 +1964,16 @@ fn projects_detail(s: &State, k: &Kit, cx: &mut Cx<State>, compact: bool) -> El 
             k,
             &format!("{base}.contexts.ci"),
             "CI check / status context",
-            "lunacy/ci",
-            Some("Check run or commit status name for CI. Empty uses `lunacy/ci`."),
+            "Lunacy / CI",
+            Some("Check run or commit status name for CI. Empty uses `Lunacy / CI`."),
         ),
         text_field_placeholder(
             s,
             k,
             &format!("{base}.contexts.deploy"),
             "Deploy check / status context",
-            "lunacy/deploy",
-            Some("Check run or commit status name for deploy. Empty uses `lunacy/deploy`."),
+            "Lunacy / Deploy",
+            Some("Check run or commit status name for deploy. Empty uses `Lunacy / Deploy`."),
         ),
     ));
 

@@ -89,7 +89,8 @@ pub fn paused_pill(k: &Kit) -> El {
 pub fn run_pill(k: &Kit, status: RunStatus) -> El {
     let s = theme::status(k);
     let (label, ink) = match status {
-        RunStatus::Running => ("Running", s.running),
+        RunStatus::Running | RunStatus::InProgress => (status.label(), s.running),
+        RunStatus::Queued => (status.label(), s.pending),
         RunStatus::Success => ("Success", s.success),
         RunStatus::Failure => ("Failed", s.failure),
         RunStatus::Error => ("Error", s.error),

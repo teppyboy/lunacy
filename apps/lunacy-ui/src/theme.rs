@@ -357,7 +357,8 @@ impl Status {
 
     pub fn for_run(self, state: RunStatus) -> Color {
         match state {
-            RunStatus::Running => self.running,
+            RunStatus::Running | RunStatus::InProgress => self.running,
+            RunStatus::Queued => self.pending,
             RunStatus::Success => self.success,
             RunStatus::Failure => self.failure,
             RunStatus::Error => self.error,

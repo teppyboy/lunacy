@@ -236,26 +236,30 @@ class Sandbox:
         self.run_idx = 0
 
     def cleanup(self) -> None:
-        if self.chrome and self.chrome.poll() is None:
+        killpg = getattr(os, "killpg", None)
+        sigkill = getattr(signal, "SIGKILL", None)
+        for proc, timeout in ((self.chrome, 3), (self.daemon, 2)):
+            if proc is None or proc.poll() is not None:
+                continue
             try:
-                os.killpg(self.chrome.pid, signal.SIGTERM)
-                self.chrome.wait(timeout=3)
-            except Exception:
+                if killpg:
+                    killpg(proc.pid, signal.SIGTERM)
+                else:
+                    proc.terminate()
+                proc.wait(timeout=timeout)
+            except (OSError, subprocess.TimeoutExpired):
                 try:
-                    os.killpg(self.chrome.pid, signal.SIGKILL)
-                except Exception:
+                    if killpg and sigkill:
+                        killpg(proc.pid, sigkill)
+                    else:
+                        proc.kill()
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
                     pass
-        if self.daemon and self.daemon.poll() is None:
-            try:
-                os.killpg(self.daemon.pid, signal.SIGTERM)
-                self.daemon.wait(timeout=2)
-            except Exception:
-                try:
-                    os.killpg(self.daemon.pid, signal.SIGKILL)
-                    self.daemon.wait(timeout=2)
-                except Exception:
-                    pass
-        shutil.rmtree(self.dir, ignore_errors=True)
+        try:
+            shutil.rmtree(self.dir)
+        except OSError as exc:
+            print(f"Sandbox cleanup failed: {exc}")
 
     def env(self, *, rune_dirs_root: pathlib.Path | None = None) -> dict[str, str]:
         e = dict(os.environ)

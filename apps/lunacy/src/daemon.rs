@@ -1154,6 +1154,80 @@ fn spawn_spec_task(
     });
 }
 
+// Remote CI is history, not a local task: it never occupies a slot or advances last_sha.
+fn record_workflow(
+    shared: &Arc<Mutex<Shared>>,
+    name: &str,
+    repo: &str,
+    update: &crate::report::WorkflowUpdate,
+    trigger: Trigger,
+) {
+    let action = &update.run;
+    let (root, ws) = {
+        let s = shared.lock().expect("shared");
+        (s.state_dir.clone(), s.ws.clone())
+    };
+    if action_claim_path(&root, name, repo, action.workflow_id, action.id).exists() {
+        return;
+    }
+    let id = action.history_id(name);
+    let previous = crate::model::find_run(&root, name, &id);
+    let status = if update.deploy {
+        RunStatus::Queued
+    } else {
+        update.status
+    };
+    if let Some(old) = &previous {
+        if old.deploy_only
+            || old.status.is_final()
+            || old.status == status
+            || (old.status == RunStatus::InProgress
+                && status == RunStatus::Queued
+                && !update.deploy)
+        {
+            return;
+        }
+    }
+    let mut row = previous
+        .unwrap_or_else(|| Run::new(name, &action.sha, update.subject.clone(), trigger, vec![]));
+    row.id = id;
+    if action.created_at > 0 {
+        row.started_at = action.created_at;
+    }
+    row.git_ref = Some(action.branch.clone());
+    row.github_url = Some(format!(
+        "https://github.com/{repo}/actions/runs/{}",
+        action.id
+    ));
+    row.trigger_reason = Some(format!("GitHub Actions run {}", action.id));
+    row.status = status;
+    if status.is_final() {
+        row.finished_at = Some(update.finished_at.unwrap_or_else(crate::model::now_secs));
+    }
+    if status == RunStatus::Failure {
+        row.failed_step = Some("GitHub Actions".into());
+    }
+    if status == RunStatus::Success {
+        row.deploy_skipped_reason = Some("CI passed on an older commit".into());
+    }
+    if let Err(err) = crate::model::persist_run(&root, &row) {
+        log::warn!("[{name}] cannot save workflow history: {err}");
+        return;
+    }
+    let mut s = shared.lock().expect("shared");
+    if let Some(p) = s.projects.iter_mut().find(|p| p.name == name) {
+        if p.last_run
+            .as_ref()
+            .is_none_or(|last| last.started_at <= row.started_at)
+        {
+            p.last_run = Some(row.clone());
+        }
+    }
+    drop(s);
+    ws.emit_run_updated(&row);
+    ws.emit_projects_updated();
+}
+
 #[allow(clippy::too_many_lines)]
 fn worker_loop(
     mut project: ProjectCfg,
@@ -1440,18 +1514,21 @@ fn worker_loop(
                 continue;
             };
             let runs = match id {
-                Some(id) => gh
-                    .verified_action(&repo, actions, id)
-                    .map(|run| run.into_iter().collect()),
+                Some(id) => gh.workflow_update(&repo, actions, id),
                 None => gh.poll_actions(&repo, actions),
             };
             match runs {
                 Err(e) => log::warn!("[{name}] Actions verification failed: {e:#}"),
                 Ok(runs) => {
-                    for run in runs {
-                        if shutdown.load(Ordering::SeqCst) || running_tasks.len() >= project_max {
+                    for update in runs {
+                        if shutdown.load(Ordering::SeqCst) {
                             break;
                         }
+                        record_workflow(&shared, &name, &repo, &update, trigger);
+                        if !update.deploy || running_tasks.len() >= project_max {
+                            continue;
+                        }
+                        let run = update.run;
                         let spec = RunSpec {
                             sha: run.sha.clone(),
                             git_ref: run.branch.clone(),

@@ -703,7 +703,7 @@ fn run_row(
         (None, Some(sk)) => Some(sk.to_string()),
         (None, None) => None,
     };
-    let indicator = if run.status == RunStatus::Running {
+    let indicator = if run.status.is_running() {
         rune_kit::Loader::new().size(13.0).color(ink).build(k)
     } else {
         widgets::dot(ink, 8.0)
@@ -725,7 +725,7 @@ fn run_row(
                     .w_full()
                     .gap(8.0)
                     .items_start()
-                    .child(if run.status == RunStatus::Running {
+                    .child(if run.status.is_running() {
                         indicator.mt(3.0)
                     } else {
                         indicator.mt(5.0)
@@ -767,7 +767,8 @@ fn run_row(
                     .child(text(timing).font(k.ty.small).color(k.c.text_faint).nowrap()),
             )
     } else {
-        let retry_btn = (!s.read_only()
+        let retry_btn = (!run.is_remote_only()
+            && !s.read_only()
             && !project_running
             && matches!(
                 run.status,

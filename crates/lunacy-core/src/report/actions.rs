@@ -1,5 +1,6 @@
 use super::Github;
 use crate::config::GithubActionsCfg;
+use crate::model::RunStatus;
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::Value;
 use std::path::Path;
@@ -12,14 +13,77 @@ pub struct ActionsRun {
     pub workflow_id: u64,
     pub sha: String,
     pub branch: String,
+    pub created_at: u64,
+}
+
+impl ActionsRun {
+    pub fn history_id(&self, project: &str) -> String {
+        format!("{project}-{}-gh-{}", self.created_at, self.id)
+    }
+}
+
+#[derive(Debug)]
+pub struct WorkflowUpdate {
+    pub run: ActionsRun,
+    pub status: RunStatus,
+    pub subject: String,
+    pub finished_at: Option<u64>,
+    pub deploy: bool,
+}
+
+fn timestamp(value: &Value) -> Option<u64> {
+    value
+        .as_str()?
+        .parse::<jiff::Timestamp>()
+        .ok()?
+        .as_second()
+        .try_into()
+        .ok()
+}
+
+fn observation(body: &Value, repo: &str, cfg: &GithubActionsCfg) -> Option<WorkflowUpdate> {
+    let run = matching_run(body, repo, cfg)?;
+    let status = match body["status"].as_str()? {
+        "queued" | "requested" | "waiting" | "pending" => RunStatus::Queued,
+        "in_progress" => RunStatus::InProgress,
+        "completed" => match body["conclusion"].as_str()? {
+            "success" => RunStatus::Success,
+            "cancelled" | "skipped" | "stale" => RunStatus::Cancelled,
+            _ => RunStatus::Failure,
+        },
+        _ => return None,
+    };
+    let subject = body["head_commit"]["message"]
+        .as_str()
+        .or_else(|| body["display_title"].as_str())
+        .unwrap_or_default()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(256)
+        .collect();
+    Some(WorkflowUpdate {
+        run,
+        status,
+        subject,
+        finished_at: timestamp(&body["updated_at"]).filter(|_| status.is_final()),
+        deploy: false,
+    })
 }
 
 fn trusted(body: &Value, repo: &str, cfg: &GithubActionsCfg) -> Option<ActionsRun> {
+    if body["status"] != "completed" || body["conclusion"] != "success" {
+        return None;
+    }
+    matching_run(body, repo, cfg)
+}
+
+fn matching_run(body: &Value, repo: &str, cfg: &GithubActionsCfg) -> Option<ActionsRun> {
     let branch = body["head_branch"].as_str()?;
     let sha = body["head_sha"].as_str()?;
     if body["event"] != "push"
-        || body["status"] != "completed"
-        || body["conclusion"] != "success"
+        || body["id"].as_u64()? == 0
         || body["run_attempt"] != 1
         || body["path"] != format!(".github/workflows/{}", cfg.workflow)
         || !body["repository"]["full_name"]
@@ -39,6 +103,7 @@ fn trusted(body: &Value, repo: &str, cfg: &GithubActionsCfg) -> Option<ActionsRu
         workflow_id: body["workflow_id"].as_u64()?,
         sha: sha.into(),
         branch: branch.into(),
+        created_at: timestamp(&body["created_at"]).unwrap_or_default(),
     })
 }
 
@@ -109,16 +174,30 @@ impl Github {
         Ok((run.id == id && self.branch_head(repo, &run.branch)? == run.sha).then_some(run))
     }
 
-    pub fn poll_actions(&self, repo: &str, cfg: &GithubActionsCfg) -> Result<Vec<ActionsRun>> {
-        let mut runs = Vec::new();
+    pub fn workflow_update(
+        &self,
+        repo: &str,
+        cfg: &GithubActionsCfg,
+        id: u64,
+    ) -> Result<Vec<WorkflowUpdate>> {
+        let body = self.actions_json(repo, &format!("actions/runs/{id}"))?;
+        let Some(mut update) = observation(&body, repo, cfg).filter(|u| u.run.id == id) else {
+            return Ok(vec![]);
+        };
+        update.deploy = update.status == RunStatus::Success
+            && self.branch_head(repo, &update.run.branch)? == update.run.sha;
+        Ok(vec![update])
+    }
+
+    pub fn poll_actions(&self, repo: &str, cfg: &GithubActionsCfg) -> Result<Vec<WorkflowUpdate>> {
+        let mut updates = Vec::new();
         for branch in &cfg.deploy_refs {
-            match self.poll_branch(repo, cfg, branch) {
-                Ok(Some(run)) => runs.push(run),
-                Ok(None) => (),
-                Err(e) => log::warn!("Actions polling failed for {branch}: {e}"),
+            if let Err(e) = self.poll_branch(repo, cfg, branch, &mut updates) {
+                log::warn!("Actions polling failed for {branch}: {e}");
             }
         }
-        Ok(runs)
+        updates.sort_by_key(|u| (u.run.created_at, u.run.id));
+        Ok(updates)
     }
 
     fn poll_branch(
@@ -126,26 +205,38 @@ impl Github {
         repo: &str,
         cfg: &GithubActionsCfg,
         branch: &str,
-    ) -> Result<Option<ActionsRun>> {
+        updates: &mut Vec<WorkflowUpdate>,
+    ) -> Result<()> {
         let head = self.branch_head(repo, branch)?;
-        // GitHub caps filtered workflow searches at 1,000 results.
         for page in 1..=10 {
-            let body=self.actions_json(repo,&format!("actions/workflows/{}/runs?branch={}&head_sha={}&event=push&status=success&per_page=100&page={page}",segment(&cfg.workflow),segment(branch),segment(&head)))?;
+            let body = self.actions_json(
+                repo,
+                &format!(
+                    "actions/workflows/{}/runs?branch={}&event=push&per_page=100&page={page}",
+                    segment(&cfg.workflow),
+                    segment(branch)
+                ),
+            )?;
             let items = body["workflow_runs"]
                 .as_array()
                 .context("Missing GitHub workflow runs")?;
-            if let Some(run) = items
+            let mut found = false;
+            for mut update in items
                 .iter()
-                .filter_map(|v| trusted(v, repo, cfg))
-                .find(|r| r.branch == branch && r.sha == head)
+                .filter_map(|v| observation(v, repo, cfg))
+                .filter(|u| u.run.branch == branch)
             {
-                return Ok(Some(run));
+                if update.run.sha == head && !found {
+                    found = true;
+                    update.deploy = update.status == RunStatus::Success;
+                }
+                updates.push(update);
             }
-            if items.len() < 100 {
+            if found || items.len() < 100 {
                 break;
             }
         }
-        Ok(None)
+        Ok(())
     }
 
     fn artifact_zip(&self, repo: &str, id: u64, limit: u64) -> Result<Vec<u8>> {
@@ -375,6 +466,46 @@ mod tests {
         assert!(err.to_string().contains("compressed size limit"));
     }
     #[test]
+    fn poll_records_remote_history_without_deploying_stale_or_failed_runs() {
+        let mut items = vec![];
+        for (id, status, conclusion) in [
+            (10, "queued", None),
+            (9, "in_progress", None),
+            (8, "completed", Some("cancelled")),
+            (7, "completed", Some("failure")),
+            (6, "completed", Some("success")),
+        ] {
+            let mut v = run();
+            v["id"] = json!(id);
+            v["status"] = json!(status);
+            v["conclusion"] = json!(conclusion);
+            if id != 10 {
+                v["head_sha"] = json!("b".repeat(40));
+            }
+            items.push(v);
+        }
+        let gh = mock(vec![
+            ("/branches/master", json!({"commit":{"sha":"a".repeat(40)}})),
+            (
+                "/runs?branch=master&event=push&per_page=100&page=1",
+                json!({"workflow_runs":items}),
+            ),
+        ]);
+        let rows = gh.poll_actions("o/r", &cfg()).unwrap();
+        assert!(rows.iter().all(|u| !u.deploy));
+        assert_eq!(
+            rows.iter().map(|u| u.status).collect::<Vec<_>>(),
+            [
+                RunStatus::Success,
+                RunStatus::Failure,
+                RunStatus::Cancelled,
+                RunStatus::InProgress,
+                RunStatus::Queued
+            ]
+        );
+    }
+
+    #[test]
     fn polls_next_page_for_current_head() {
         let gh = mock(vec![
             ("/branches/master", json!({"commit":{"sha":"a".repeat(40)}})),
@@ -388,7 +519,12 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            gh.poll_actions("o/r", &cfg()).unwrap(),
+            gh.poll_actions("o/r", &cfg())
+                .unwrap()
+                .into_iter()
+                .filter(|u| u.deploy)
+                .map(|u| u.run)
+                .collect::<Vec<_>>(),
             vec![trusted(&run(), "o/r", &cfg()).unwrap()]
         );
     }

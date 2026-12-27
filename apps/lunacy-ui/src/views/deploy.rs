@@ -344,7 +344,7 @@ fn project_card(
     let reporting_str = {
         let gh = if proj.reporting.github_enabled {
             let ctx = if proj.reporting.deploy_context.is_empty() {
-                "lunacy/deploy"
+                "Lunacy / Deploy"
             } else {
                 proj.reporting.deploy_context.as_str()
             };

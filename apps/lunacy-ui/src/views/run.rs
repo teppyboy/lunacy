@@ -324,7 +324,13 @@ pub fn view(
     };
 
     let stacked = compact || layout_w < 860.0;
-    let body = if !s.logs_allowed(&run.id) {
+    let body = if run.is_remote_only() {
+        widgets::empty_state(
+            k,
+            "GitHub Actions",
+            "Open GitHub Actions to view jobs and logs.",
+        )
+    } else if !s.logs_allowed(&run.id) {
         steps_pane(s, k, run, hair, compact, true, layout_w)
     } else if stacked {
         col()
@@ -423,19 +429,24 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
         });
 
     let github_btn = github_link(run, repo.as_deref()).map(|link| {
-        Button::new("View on GitHub")
-            .icon(&icons::EXTERNAL_LINK)
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
-                let _ = tx.open_url(&link);
-            })
-            .build(k)
-            .key("run-github")
+        Button::new(if run.is_remote_only() {
+            "View on GitHub Actions"
+        } else {
+            "View on GitHub"
+        })
+        .icon(&icons::EXTERNAL_LINK)
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+            let _ = tx.open_url(&link);
+        })
+        .build(k)
+        .key("run-github")
     });
     let cancelling = s.cancelling.as_deref() == Some(run.id.as_str());
     let cancel_id = run.id.clone();
-    let cancel_btn = (!s.read_only() && run.status == RunStatus::Running).then(|| {
+    let can_manage = !run.is_remote_only() && !s.read_only();
+    let cancel_btn = (can_manage && run.status == RunStatus::Running).then(|| {
         Button::new(if cancelling {
             "Cancelling…"
         } else {
@@ -462,7 +473,7 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
     } else {
         "Already running"
     };
-    let retry_btn = (!s.read_only() && !run.status.is_running()).then(|| {
+    let retry_btn = (can_manage && !run.status.is_running()).then(|| {
         let retrying_this = s.retrying.as_deref() == Some(run.id.as_str());
         let failed_like = matches!(
             run.status,
@@ -498,7 +509,7 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
             .key("run-retry")
     });
     let force_deploy_btn =
-        (!s.read_only() && !run.status.is_running() && run.pr_number.is_none() && has_deploy_step)
+        (can_manage && !run.status.is_running() && run.pr_number.is_none() && has_deploy_step)
             .then(|| {
                 let deploying = s.force_deploying.as_deref() == Some(run.id.as_str());
                 let deploy_id = run.id.clone();

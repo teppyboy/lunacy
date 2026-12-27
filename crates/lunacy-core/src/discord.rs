@@ -193,7 +193,7 @@ pub(crate) fn finish_payload_with_options(
         RunStatus::Failure => ("failure", 0xE74C3C),
         RunStatus::Error => ("error", 0xE67E22),
         RunStatus::Cancelled => ("cancelled", 0x95A5A6),
-        RunStatus::Running => ("running", 0x3498DB),
+        RunStatus::Queued | RunStatus::InProgress | RunStatus::Running => ("running", 0x3498DB),
     };
     let link = match repo {
         Some(repo) => format!("[{repo}](https://github.com/{repo}/commit/{})", run.sha),

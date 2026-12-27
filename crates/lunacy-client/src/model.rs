@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 pub enum RunStatus {
     #[default]
     Running,
+    Queued,
+    #[serde(rename = "in_progress")]
+    InProgress,
     Success,
     Failure,
     Error,
@@ -18,11 +21,16 @@ pub enum RunStatus {
 
 impl RunStatus {
     pub fn is_running(self) -> bool {
-        matches!(self, RunStatus::Running)
+        matches!(
+            self,
+            RunStatus::Running | RunStatus::Queued | RunStatus::InProgress
+        )
     }
     pub fn label(self) -> &'static str {
         match self {
             RunStatus::Running => "Running",
+            RunStatus::Queued => "Queued",
+            RunStatus::InProgress => "CI running",
             RunStatus::Success => "Success",
             RunStatus::Failure => "Failure",
             RunStatus::Error => "Error",
@@ -179,6 +187,18 @@ pub struct Run {
 }
 
 impl Run {
+    pub fn is_remote_only(&self) -> bool {
+        !self.deploy_only
+            && self
+                .trigger_reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("GitHub Actions "))
+            && self
+                .id
+                .rsplit_once("-gh-")
+                .is_some_and(|(_, id)| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    }
+
     pub fn duration_ms(&self, now: u64) -> u64 {
         let end = self.finished_at.unwrap_or(now);
         end.saturating_sub(self.started_at) * 1000
@@ -371,6 +391,7 @@ impl Project {
             return ProjectState::Running;
         }
         match self.last_run.as_ref().map(|r| r.status) {
+            Some(RunStatus::Queued | RunStatus::InProgress) => ProjectState::Running,
             Some(RunStatus::Success) => ProjectState::Success,
             Some(RunStatus::Failure) => ProjectState::Failure,
             Some(RunStatus::Error) => ProjectState::Error,
@@ -760,6 +781,21 @@ pub fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actions_history_status_and_identity() {
+        for (wire, label) in [("queued", "Queued"), ("in_progress", "CI running")] {
+            let mut run: Run = serde_json::from_value(serde_json::json!({
+                "id":"app-gh-123", "trigger_reason":"GitHub Actions build", "status":wire
+            }))
+            .unwrap();
+            assert_eq!(run.status.label(), label);
+            assert!(run.status.is_running());
+            assert!(run.is_remote_only());
+            run.id = "app-gh-123-local".into();
+            assert!(!run.is_remote_only());
+        }
+    }
 
     #[test]
     fn trigger_label_maps_known_sources() {

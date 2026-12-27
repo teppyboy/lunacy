@@ -67,8 +67,8 @@
         },
         "reporting": {
           "github_enabled": true,
-          "ci_context": "lunacy/ci",
-          "deploy_context": "lunacy/deploy",
+          "ci_context": "Lunacy / CI",
+          "deploy_context": "Lunacy / Deploy",
           "discord_source": "project",
           "discord_notify_on": "all"
         },
@@ -147,8 +147,8 @@
         },
         "reporting": {
           "github_enabled": true,
-          "ci_context": "lunacy/ci",
-          "deploy_context": "lunacy/deploy",
+          "ci_context": "Lunacy / CI",
+          "deploy_context": "Lunacy / Deploy",
           "discord_source": "global",
           "discord_notify_on": "failures"
         },
@@ -809,8 +809,8 @@
           "NODE_OPTIONS": "--max-old-space-size=4096"
         },
         "contexts": {
-          "ci": "lunacy/ci",
-          "deploy": "lunacy/deploy"
+          "ci": "Lunacy / CI",
+          "deploy": "Lunacy / Deploy"
         },
         "discord_webhook_url": "********",
         "platforms": {},
@@ -884,8 +884,8 @@
         "poll_interval": 300,
         "env": {},
         "contexts": {
-          "ci": "lunacy/ci",
-          "deploy": "lunacy/deploy"
+          "ci": "Lunacy / CI",
+          "deploy": "Lunacy / Deploy"
         },
         "platforms": {},
         "ci": [
@@ -927,8 +927,8 @@
         "checkout": "none",
         "env": {},
         "contexts": {
-          "ci": "lunacy/ci",
-          "deploy": "lunacy/deploy"
+          "ci": "Lunacy / CI",
+          "deploy": "Lunacy / Deploy"
         },
         "platforms": {},
         "ci": [

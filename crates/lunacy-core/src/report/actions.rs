@@ -120,6 +120,18 @@ fn segment(s: &str) -> String {
     out
 }
 
+// Never format transport errors directly: they may contain a signed download URL.
+fn download_error(err: ureq::Error) -> anyhow::Error {
+    match err {
+        ureq::Error::BodyExceedsLimit(bytes) => {
+            anyhow!("Download exceeds remaining compressed size limit ({bytes} bytes)")
+        }
+        ureq::Error::Timeout(_) => anyhow!("Artifact download timed out"),
+        ureq::Error::Io(e) => anyhow!("Artifact download interrupted ({:?})", e.kind()),
+        _ => anyhow!("Artifact download failed"),
+    }
+}
+
 impl Github {
     fn actions_get(&self, repo: &str, path: &str) -> Result<Response<ureq::Body>> {
         let token = self
@@ -258,11 +270,11 @@ impl Github {
                 .agent
                 .get(uri)
                 .config()
-                .timeout_global(Some(Duration::from_secs(120)))
+                .timeout_global(Some(Duration::from_secs(600)))
                 .max_redirects(0)
                 .build()
                 .call()
-                .map_err(|_| anyhow!("GitHub artifact download failed"))?;
+                .map_err(download_error)?;
         }
         ensure!(
             response.status() == 200,
@@ -274,9 +286,7 @@ impl Github {
             .with_config()
             .limit(limit)
             .read_to_vec()
-            .map_err(|_| {
-                anyhow!("GitHub artifact download failed or exceeded compressed size limit")
-            })
+            .map_err(download_error)
     }
 
     pub fn download_actions(
@@ -342,7 +352,9 @@ impl Github {
                     && Path::new(name).file_name() == Some(name.as_ref()),
                 "Unsafe GitHub artifact name"
             );
-            let bytes = self.artifact_zip(repo, ids[name], compressed)?;
+            let bytes = self
+                .artifact_zip(repo, ids[name], compressed)
+                .with_context(|| format!("Downloading {name}"))?;
             compressed -= bytes.len() as u64;
             crate::archive::extract_bounded(
                 &bytes,

@@ -497,6 +497,11 @@ impl ProjectState {
 /// A request from the API to the owner worker.
 #[derive(Debug, Clone)]
 pub enum Command {
+    RedeployAction {
+        action: crate::report::ActionsRun,
+        reason: String,
+        reserved: (usize, Arc<AtomicBool>),
+    },
     WorkflowRun {
         id: u64,
     },
@@ -712,6 +717,7 @@ fn spawn_worker(
 
 #[derive(Debug, Clone)]
 struct QueuedTrigger {
+    action: Option<crate::report::ActionsRun>,
     sha: Option<String>,
     force: bool,
     trigger: Trigger,
@@ -721,6 +727,27 @@ struct QueuedTrigger {
     force_deploy: bool,
     trigger_reason: Option<String>,
     reserved: Option<(usize, Arc<AtomicBool>)>,
+}
+
+impl QueuedTrigger {
+    fn redeploy(
+        action: crate::report::ActionsRun,
+        reason: String,
+        reserved: (usize, Arc<AtomicBool>),
+    ) -> Self {
+        Self {
+            sha: Some(action.sha.clone()),
+            git_ref: Some(action.branch.clone()),
+            action: Some(action),
+            trigger: Trigger::Manual,
+            force: true,
+            deploy_only: true,
+            force_deploy: false,
+            pr: None,
+            trigger_reason: Some(reason),
+            reserved: Some(reserved),
+        }
+    }
 }
 
 struct RunningTask {
@@ -1004,7 +1031,13 @@ fn spawn_queued_trigger_task(
     });
 }
 
-fn action_claim_path(state: &Path, project: &str, repo: &str, workflow: u64, run: u64) -> PathBuf {
+pub(crate) fn action_claim_path(
+    state: &Path,
+    project: &str,
+    repo: &str,
+    workflow: u64,
+    run: u64,
+) -> PathBuf {
     use sha2::{Digest, Sha256};
     let scope = Sha256::digest(format!("{project}\0{}", repo.to_ascii_lowercase()));
     use std::fmt::Write;
@@ -1293,6 +1326,11 @@ fn worker_loop(
                 }
                 Command::Reload => want_reload = true,
                 Command::WorkflowRun { id } => workflow_ids.push_back(id),
+                Command::RedeployAction {
+                    action,
+                    reason,
+                    reserved,
+                } => queued.push_back(QueuedTrigger::redeploy(action, reason, reserved)),
                 Command::CancelQueued => {
                     workflow_ids.clear();
                     discard_queued_triggers(&shared, &name, &mut queued);
@@ -1315,6 +1353,7 @@ fn worker_loop(
                         }
                     }
                     queued.push_back(QueuedTrigger {
+                        action: None,
                         sha,
                         force,
                         trigger,
@@ -1353,9 +1392,17 @@ fn worker_loop(
 
         let project_max = project.effective_max_concurrent_runs();
 
-        if project.github_actions.is_some() {
-            discard_queued_triggers(&shared, &name, &mut queued);
-        } else {
+        // Never turn a queued local trigger into an Actions deploy or vice versa after reload.
+        queued.retain(|q| {
+            if q.action.is_some() == project.github_actions.is_some() {
+                return true;
+            }
+            if let Some((slot, _)) = &q.reserved {
+                release_reserved_slot_shared(&shared, &name, *slot);
+            }
+            false
+        });
+        if project.github_actions.is_none() {
             workflow_ids.clear();
         }
 
@@ -1454,6 +1501,14 @@ fn worker_loop(
                     continue;
                 }
                 Ok(Command::WorkflowRun { id }) => workflow_ids.push_back(id),
+                Ok(Command::RedeployAction {
+                    action,
+                    reason,
+                    reserved,
+                }) => {
+                    queued.push_back(QueuedTrigger::redeploy(action, reason, reserved));
+                    continue;
+                }
                 Ok(Command::CancelQueued) => {
                     workflow_ids.clear();
                     discard_queued_triggers(&shared, &name, &mut queued);
@@ -1477,6 +1532,7 @@ fn worker_loop(
                         }
                     }
                     queued.push_back(QueuedTrigger {
+                        action: None,
                         sha,
                         force,
                         trigger,
@@ -1759,7 +1815,7 @@ fn handle_queued_trigger_with_slot(
     }
 
     let spec = RunSpec {
-        action: None,
+        action: q.action,
         sha: target,
         trigger: q.trigger,
         git_ref,
@@ -1849,7 +1905,7 @@ fn resolve_queued_sha(
     }
 }
 
-fn github_client(cfg: &Config, project_name: &str) -> Option<Github> {
+pub(crate) fn github_client(cfg: &Config, project_name: &str) -> Option<Github> {
     cfg.github.as_ref().and_then(|g| {
         if !g.enabled() {
             return None;

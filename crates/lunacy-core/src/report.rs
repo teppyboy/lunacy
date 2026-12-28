@@ -659,11 +659,23 @@ impl StepChecks {
                 StepStatus::Success => Some("success"),
                 StepStatus::Failure => Some("failure"),
                 StepStatus::Timeout => Some("timed_out"),
+                // A failed artifact prerequisite must not turn required deploy checks green.
+                StepStatus::Skipped
+                    if step.phase == Phase::Deploy && run.status == RunStatus::Error =>
+                {
+                    Some("failure")
+                }
                 StepStatus::Skipped => Some("skipped"),
                 StepStatus::Cancelled => Some("cancelled"),
             };
             let body = if let Some(result) = conclusion {
                 let mut summary = steps_markdown(run, 50);
+                if step.status == StepStatus::Skipped && result == "failure" {
+                    summary.insert_str(
+                        0,
+                        "Deployment could not start. See the run error in Lunacy.\n\n",
+                    );
+                }
                 let failed = matches!(step.status, StepStatus::Failure | StepStatus::Timeout);
                 if failed {
                     summary.push('\n');
@@ -909,7 +921,7 @@ mod tests {
                     json!({"id":requests.len()}).to_string(),
                 ))
                 .unwrap();
-                if requests.len() == 7 {
+                if requests.len() == 8 {
                     break;
                 }
             }
@@ -936,8 +948,12 @@ mod tests {
             checks.sync(&gh, "org/demo", &run, &report.state_dir);
             checks.sync(&gh, "org/demo", &run, &report.state_dir);
         }
+        run.status = RunStatus::Error;
+        checks.checks.last_mut().unwrap().2 = StepStatus::Pending;
+        checks.sync(&gh, "org/demo", &run, &report.state_dir);
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 7);
+        assert_eq!(requests.len(), 8);
+        assert_eq!(requests[7].1["conclusion"], "failure");
         for (i, name) in [
             "Lunacy / CI / Lint",
             "Lunacy / CI / Test",

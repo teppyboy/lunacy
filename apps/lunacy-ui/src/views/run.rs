@@ -377,7 +377,7 @@ fn failure_label(run: &Run) -> &'static str {
     match failed.map(|step| step.phase) {
         Some(Phase::Ci) => "CI failed at",
         Some(Phase::Deploy) => "Deploy failed at",
-        None => "failed at",
+        None => "",
     }
 }
 
@@ -545,6 +545,21 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
             crate::model::RunStatus::Failure | crate::model::RunStatus::Error
         )
     });
+    let failure = failed.map(|message| {
+        let label = failure_label(run);
+        let message = if label.is_empty() {
+            message
+        } else {
+            format!("{label} {message}")
+        };
+        text(message)
+            .key("run-failure")
+            .w_full()
+            .min_w(0.0)
+            .font(k.ty.ui_medium)
+            .color(theme::status(k).failure)
+            .wrap_anywhere()
+    });
     let _ = &host;
 
     if compact {
@@ -624,20 +639,9 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
                             .wrap_anywhere()
                             .shrink()
                             .min_w(0.0),
-                    )
-                    .child(el().grow(1.0))
-                    .children(failed.map(|step| {
-                        row()
-                            .gap(6.0)
-                            .center_y()
-                            .child(
-                                text(failure_label(run))
-                                    .font(k.ty.small)
-                                    .color(k.c.text_faint),
-                            )
-                            .child(widgets::pill(k, step, theme::status(k).failure))
-                    })),
+                    ),
             )
+            .children(failure)
             .child(facts)
             .children((!run.subject.is_empty()).then(|| {
                 text(run.subject.clone())
@@ -744,20 +748,9 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
                         .color(k.c.text_faint)
                         .nowrap()
                         .min_w(0.0),
-                )
-                .child(el().grow(1.0))
-                .children(failed.map(|step| {
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            text(failure_label(run))
-                                .font(k.ty.small)
-                                .color(k.c.text_faint),
-                        )
-                        .child(widgets::pill(k, step, theme::status(k).failure))
-                })),
+                ),
         )
+        .children(failure)
         .child(meta)
         .children(trigger_reason)
         .children(skipped_notice)
@@ -1796,7 +1789,7 @@ mod tests {
         run.steps[0].phase = Phase::Deploy;
         assert_eq!(failure_label(&run), "Deploy failed at");
         run.steps.clear();
-        assert_eq!(failure_label(&run), "failed at");
+        assert_eq!(failure_label(&run), "");
     }
 
     fn sub(job: &str, job_id: &str, name: &str, status: StepStatus) -> Substep {

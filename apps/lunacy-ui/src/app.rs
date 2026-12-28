@@ -3523,6 +3523,38 @@ mod tests {
     }
 
     #[test]
+    fn run_error_wraps_inside_header() {
+        const ERROR: &str = "GitHub Actions artifacts: GitHub artifact download failed or exceeded compressed size limit";
+        for width in [390.0, 460.0, 1180.0] {
+            let rt = setup_runtime(
+                |s| {
+                    let id = crate::demo::failed_run().unwrap().id;
+                    crate::demo::load(s, View::Run { id });
+                    let run = s.run.as_mut().unwrap();
+                    run.status = crate::model::RunStatus::Error;
+                    run.failed_step = Some(ERROR.into());
+                },
+                width,
+                844.0,
+            );
+            let els = rt.elements();
+            let rect = |key: &str| {
+                els.iter()
+                    .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect
+            };
+            let [x, y, w, h] = rect("run-header");
+            let [left, top, ww, hh] = rect("run-failure");
+            assert!(left >= x && left + ww <= x + w + 0.5 && top >= y && top + hh <= y + h + 0.5);
+            assert!(width > 460.0 || hh > 24.0, "{width}: {hh}");
+            assert!(els
+                .iter()
+                .any(|e| !e.exiting && e.text.as_deref() == Some(ERROR)));
+        }
+    }
+
+    #[test]
     fn retry_button_renders_variants_disables_when_busy_and_dispatches() {
         use crate::model::RunStatus;
 

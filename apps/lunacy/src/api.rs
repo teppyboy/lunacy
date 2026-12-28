@@ -950,6 +950,103 @@ struct RunDeployBody {
     reason: Option<String>,
 }
 
+// Reuse the original claim, never clear it: polling must not duplicate an operator retry.
+fn redeploy_action(
+    state: &Arc<ApiState>,
+    run: &Run,
+    reason: Option<&str>,
+    operation: &str,
+) -> Response {
+    use crate::daemon::{action_claim_path, github_client, resolve_github_repo};
+    if !run.deploy_only || !run.status.is_final() || run.pr_number.is_some() {
+        return actions_only_error();
+    }
+    let (cfg, root) = {
+        let s = state.shared.lock().expect("shared");
+        (s.config.clone(), s.state_dir.clone())
+    };
+    let Some(project) = cfg
+        .project(&run.project)
+        .filter(|p| cfg.github_enabled_for(p) && !p.deploy.is_empty())
+    else {
+        return actions_only_error();
+    };
+    let (Some(actions), Some(repo)) = (&project.github_actions, resolve_github_repo(project))
+    else {
+        return actions_only_error();
+    };
+    let Some(id) = run
+        .github_url
+        .as_deref()
+        .and_then(|u| u.strip_prefix(&format!("https://github.com/{repo}/actions/runs/")))
+        .and_then(|id| id.parse::<u64>().ok())
+    else {
+        return actions_only_error();
+    };
+    let Some(gh) = github_client(&cfg, &run.project) else {
+        return error_response(503, "GitHub authentication unavailable");
+    };
+    let action = match gh.verified_action(&repo, actions, id) {
+        Ok(Some(a))
+            if a.sha == run.sha
+                && run.git_ref.as_ref() == Some(&a.branch)
+                && action_claim_path(&root, &run.project, &repo, a.workflow_id, id).is_file() =>
+        {
+            a
+        }
+        Ok(_) => {
+            return error_response(
+                409,
+                "Only a successful, trusted workflow at the current branch head can be redeployed",
+            )
+        }
+        Err(_) => return error_response(502, "Could not verify the original workflow with GitHub"),
+    };
+    let Some(tx) = state
+        .commands
+        .lock()
+        .expect("commands")
+        .get(&run.project)
+        .cloned()
+    else {
+        return error_response(503, "project worker is not running");
+    };
+    let (reserved, ws) = {
+        let mut s = state.shared.lock().expect("shared");
+        let Some(p) = s.projects.iter_mut().find(|p| p.name == run.project) else {
+            return error_response(404, "project not found");
+        };
+        let Some(slot) = p.try_reserve_pending_slot(
+            1,
+            Some(action.sha.clone()),
+            Some(action.branch.clone()),
+            None,
+        ) else {
+            return error_response(409, "project is already running");
+        };
+        (slot, s.ws.clone())
+    };
+    let slot = reserved.0;
+    let reason = model::sanitize_trigger_reason(reason)
+        .unwrap_or_else(|| format!("{operation} of {}", run.id));
+    if tx
+        .send(Command::RedeployAction {
+            action,
+            reason,
+            reserved,
+        })
+        .is_err()
+    {
+        release_reserved_slot(state, &run.project, slot);
+        return error_response(503, "project worker is not running");
+    }
+    ws.emit_projects_updated();
+    json_response(
+        202,
+        &json!({"queued":true,"project":run.project,"sha":run.sha,"run_id":run.id,"deploy_only":true}),
+    )
+}
+
 fn handle_deploy_run(state: &Arc<ApiState>, body: &str, id: &str) -> Response {
     let parsed: RunDeployBody = if body.trim().is_empty() {
         RunDeployBody::default()
@@ -984,7 +1081,8 @@ fn handle_deploy_run(state: &Arc<ApiState>, body: &str, id: &str) -> Response {
             return error_response(400, "project has no deploy steps");
         }
         if cfg_p.github_actions.is_some() {
-            return actions_only_error();
+            drop(shared);
+            return redeploy_action(state, &run, parsed.reason.as_deref(), "Force deploy");
         }
         let max_c = cfg_p.effective_max_concurrent_runs();
         let ws = shared.ws.clone();
@@ -1117,7 +1215,8 @@ fn handle_retry_run(state: &Arc<ApiState>, body: &str, id: &str) -> Response {
             return error_response(404, "project not found");
         };
         if cfg_p.github_actions.is_some() {
-            return actions_only_error();
+            drop(shared);
+            return redeploy_action(state, &run, parsed.reason.as_deref(), "Retry");
         }
         let max_c = cfg_p.effective_max_concurrent_runs();
         let ws = shared.ws.clone();

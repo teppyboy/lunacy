@@ -3558,6 +3558,10 @@ impl State {
             5.0
         };
         let until = self.clock.max(tx.clock()) + life;
+        if kind == ToastKind::Error {
+            self.toasts
+                .retain(|t| t.kind != kind || t.title != title || t.body != body);
+        }
         self.toasts.push(Toast {
             id,
             title: title.to_string(),
@@ -5115,6 +5119,18 @@ mod tests {
         assert_eq!(err_toast.kind, ToastKind::Error);
         assert_eq!(err_toast.title, "Could not retry run");
         assert_eq!(err_toast.body, "unknown run");
+        let count = s.toasts.len();
+        s.toast(
+            &mut tx,
+            ToastKind::Error,
+            "Could not retry run",
+            "unknown run",
+        );
+        assert_eq!(s.toasts.len(), count);
+        assert_eq!(
+            s.toasts.iter().filter(|t| t.body == "unknown run").count(),
+            1
+        );
     }
 
     #[test]

@@ -307,15 +307,20 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
         .collect();
     let mut run = Run::new(&project.name, sha, subject, spec.trigger, steps);
     if let Some(action) = &spec.action {
-        run.id = action.history_id(&project.name);
-        if action.created_at > 0 {
-            run.started_at = action.created_at;
+        let original = action.history_id(&project.name);
+        if !matches!(spec.trigger, Trigger::Manual) {
+            run.id.clone_from(&original);
+            if action.created_at > 0 {
+                run.started_at = action.created_at;
+            }
         }
-        if let Some(previous) = crate::model::find_run(ctx.state_dir, &project.name, &run.id) {
+        if let Some(previous) = crate::model::find_run(ctx.state_dir, &project.name, &original) {
             if run.subject.is_empty() {
                 run.subject = previous.subject;
             }
-            run.trigger = previous.trigger;
+            if run.id == original {
+                run.trigger = previous.trigger;
+            }
         }
     }
     run.trigger_reason = crate::model::sanitize_trigger_reason(spec.trigger_reason.as_deref());
@@ -494,12 +499,7 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
                         Err(e) => {
                             run.status = RunStatus::Error;
                             run.failed_step = Some(format!("GitHub Actions artifacts: {e:#}"));
-                            let mut deploy =
-                                run.steps.iter_mut().filter(|s| s.phase == Phase::Deploy);
-                            if let Some(first) = deploy.next() {
-                                first.status = StepStatus::Failure;
-                            }
-                            for step in deploy {
+                            for step in run.steps.iter_mut().filter(|s| s.phase == Phase::Deploy) {
                                 step.status = StepStatus::Skipped;
                             }
                         }

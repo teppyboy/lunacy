@@ -18,15 +18,20 @@ use std::{
 
 #[test]
 fn poll_and_webhook_deploy_exact_artifact_once_across_restart() {
-    exercise(false);
+    exercise(false, false);
 }
 
 #[test]
 fn rerun_during_download_blocks_deploy() {
-    exercise(true);
+    exercise(true, false);
 }
 
-fn exercise(rerun: bool) {
+#[test]
+fn operator_can_retry_failed_artifact_download_and_redeploy_verified_run() {
+    exercise(false, true);
+}
+
+fn exercise(rerun: bool, manual: bool) {
     let fx = common::Fixture::new();
     let sha = fx.commit("README", "demo", "first");
     let state = tempfile::tempdir().unwrap();
@@ -44,6 +49,9 @@ fn exercise(rerun: bool) {
     let release = completed.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let done = stop.clone();
+    let stale = Arc::new(AtomicBool::new(false));
+    let moved = stale.clone();
+    let mut fail_download = manual;
     let server = std::thread::spawn(move || {
         while !done.load(Ordering::Relaxed) {
             let Some(req) = api.recv_timeout(Duration::from_millis(50)).unwrap() else {
@@ -58,6 +66,9 @@ fn exercise(rerun: bool) {
             }
             let path = req.url().split('?').next().unwrap();
             let body = match path {
+                "/repos/org/demo/branches/master" if moved.load(Ordering::SeqCst) => {
+                    json!({"commit":{"sha":"b".repeat(40)}})
+                }
                 "/repos/org/demo/branches/master" => json!({"commit":{"sha":sha}}),
                 "/repos/org/demo/actions/workflows/build.yml/runs" => {
                     json!({"workflow_runs":[run]})
@@ -67,6 +78,10 @@ fn exercise(rerun: bool) {
                     json!({"total_count":2,"artifacts":[{"id":13,"name":"other"},{"id":17,"name":"dist","expired":false,"size_in_bytes":archive.len(),"workflow_run":{"id":42,"head_sha":sha}}]})
                 }
                 "/repos/org/demo/actions/artifacts/17/zip" => {
+                    if std::mem::take(&mut fail_download) {
+                        req.respond(tiny_http::Response::empty(503)).unwrap();
+                        continue;
+                    }
                     if rerun {
                         run["run_attempt"] = json!(2);
                     }
@@ -86,6 +101,9 @@ fn exercise(rerun: bool) {
 [general]
 state_dir='{}'
 trigger_mode='both'
+[server]
+listen='127.0.0.1:0'
+token='operator'
 [github]
 api_url='http://{addr}'
 token='local-test'
@@ -133,7 +151,7 @@ run='test "$LUNACY_CI_DIR" = "$LUNACY_ARTIFACT_DIR" && cat "$LUNACY_ARTIFACT_DIR
             if let Some(run) = runs.first().filter(|r| r.status.is_final()) {
                 assert_eq!(
                     run.status,
-                    if rerun {
+                    if rerun || (manual && start == 0) {
                         RunStatus::Error
                     } else {
                         RunStatus::Success
@@ -148,13 +166,79 @@ run='test "$LUNACY_CI_DIR" = "$LUNACY_ARTIFACT_DIR" && cat "$LUNACY_ARTIFACT_DIR
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+        if manual && start == 0 {
+            let failed = list_runs(state.path(), "demo", 5).remove(0);
+            assert!(failed.failed_step.unwrap().contains("Downloading dist"));
+            assert!(failed
+                .steps
+                .iter()
+                .all(|s| s.status == lunacy::model::StepStatus::Skipped));
+            use lunacy::api::{self, ApiState};
+            use std::io::Read;
+            let commands = Default::default();
+            daemon.sync_commands(&commands);
+            let api = Arc::new(ApiState {
+                shared: daemon.shared.clone(),
+                commands,
+                config_path: path.clone(),
+                reloads: Default::default(),
+                discord_test_guard: Default::default(),
+            });
+            let addr = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            std::thread::spawn(move || api::serve(api, &addr.to_string()).unwrap());
+            for (count, op) in [(2, "retry"), (3, "deploy"), (4, "retry"), (4, "deploy")] {
+                stale.store(count == 4, Ordering::SeqCst);
+                let row = list_runs(state.path(), "demo", 5).remove(0);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut stream = loop {
+                    if let Ok(s) = std::net::TcpStream::connect(addr) {
+                        break s;
+                    }
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(25));
+                };
+                write!(stream,"POST /api/runs/{}/{op} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer operator\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",row.id).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).unwrap();
+                if count == 4 {
+                    assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+                    continue;
+                }
+                assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+                loop {
+                    let rows = list_runs(state.path(), "demo", 5);
+                    if rows.len() == count
+                        && rows[0].status == RunStatus::Success
+                        && !daemon.shared.lock().unwrap().projects[0].running
+                    {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "{rows:?}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
         std::thread::sleep(Duration::from_millis(500));
         daemon.shutdown();
     }
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
-    assert_eq!(list_runs(state.path(), "demo", 5).len(), 1);
-    if rerun {
+    assert_eq!(
+        list_runs(state.path(), "demo", 5).len(),
+        if manual { 3 } else { 1 }
+    );
+    if manual {
+        assert_eq!(
+            std::fs::read(fx.work.join("deployed")).unwrap(),
+            b"hellohello"
+        );
+    } else if rerun {
         assert!(!fx.work.join("deployed").exists());
     } else {
         assert_eq!(std::fs::read(fx.work.join("deployed")).unwrap(), b"hello");

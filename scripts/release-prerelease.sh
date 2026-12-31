@@ -57,7 +57,7 @@ TARGET_ROOT="${LUNACY_CARGO_TARGET_ROOT:-$HOME/.local/share/lunacy/cargo-target}
 DAEMON_TARGET="$TARGET_ROOT/lunacy"
 UI_TARGET="$TARGET_ROOT/lunacy-ui"
 
-for cmd in cargo cargo-xwin git python3 tar sha256sum; do
+for cmd in cargo cargo-xwin git makensis python3 tar sha256sum; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "error: required command not found on PATH: $cmd" >&2
     exit 1
@@ -200,6 +200,13 @@ with zipfile.ZipFile(zip_path, "r") as zf:
         raise SystemExit(f"error: missing expected zip entries: {missing}")
 PY
 
+echo "==> [release] Building per-user Windows UI installer"
+makensis -V2 -NOCD "-DUI_BIN=$win_dir/lunacy-ui.exe" "-DSETUP=$out/lunacy-windows-x86_64-setup.exe" scripts/lunacy-ui.nsi
+if [ "$(head -c 2 "$out/lunacy-windows-x86_64-setup.exe")" != MZ ]; then
+  echo "error: invalid Windows installer" >&2
+  exit 1
+fi
+
 # 3. Web WASM bundle tarball
 web_dir="$pkg_root/lunacy-web"
 mkdir -p "$web_dir"
@@ -216,6 +223,7 @@ tar -tzf "$out/lunacy-web.tar.gz" >/dev/null
   sha256sum \
     lunacy-linux-x86_64.tar.gz \
     lunacy-windows-x86_64.zip \
+    lunacy-windows-x86_64-setup.exe \
     lunacy-web.tar.gz > SHA256SUMS.txt
   sha256sum -c SHA256SUMS.txt
 )
@@ -231,10 +239,11 @@ Rolling pre-release build from \`${SHORT_SHA}\`.
 
 ### Artifacts
 
-| Platform | Target | Archive | Contents |
+| Platform | Target | Download | Contents |
 | --- | --- | --- | --- |
 | Linux | \`x86_64-unknown-linux-gnu\` | \`lunacy-linux-x86_64.tar.gz\` | \`lunacy\`, \`lunacy-ui\`, \`web/\`, \`config.example.toml\`, \`README.md\`, \`contrib/lunacy.service\`, \`contrib/lunacy.desktop\`, \`icons/\` |
 | Windows | \`x86_64-pc-windows-msvc\` | \`lunacy-windows-x86_64.zip\` | \`lunacy.exe\`, \`lunacy-ui.exe\`, \`web/\`, \`config.example.toml\`, \`README.md\` |
+| Windows | \`x86_64-pc-windows-msvc\` | \`lunacy-windows-x86_64-setup.exe\` | Per-user desktop UI installer (no daemon) |
 | Web | \`wasm32\` static bundle | \`lunacy-web.tar.gz\` | \`apps/lunacy-ui/dist/\` static web UI |
 
 > Note: macOS builds are not included yet.
@@ -290,6 +299,7 @@ if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
   gh release upload "$TAG" -R "$REPO" --clobber \
     "$out/lunacy-linux-x86_64.tar.gz" \
     "$out/lunacy-windows-x86_64.zip" \
+    "$out/lunacy-windows-x86_64-setup.exe" \
     "$out/lunacy-web.tar.gz" \
     "$out/SHA256SUMS.txt"
 else
@@ -300,6 +310,7 @@ else
     --notes-file "$notes" \
     "$out/lunacy-linux-x86_64.tar.gz" \
     "$out/lunacy-windows-x86_64.zip" \
+    "$out/lunacy-windows-x86_64-setup.exe" \
     "$out/lunacy-web.tar.gz" \
     "$out/SHA256SUMS.txt"
 fi

@@ -335,18 +335,26 @@ mod native {
     }
 
     fn fetch_update_info(url: &str, target: &str, local_sha: &str) -> Result<CheckOutcome, String> {
-        let text = get_text(url, 15)?;
+        parse_update_info(&get_text(url, 15)?, target, local_sha)
+    }
+
+    fn parse_update_info(
+        text: &str,
+        target: &str,
+        local_sha: &str,
+    ) -> Result<CheckOutcome, String> {
         let payload: ReleasePayload =
-            serde_json::from_str(&text).map_err(|e| format!("invalid release JSON: {e}"))?;
+            serde_json::from_str(text).map_err(|e| format!("invalid release JSON: {e}"))?;
 
         let commitish = payload.target_commitish.trim();
-        let remote_sha = if commitish.len() >= 7 && commitish.chars().all(|c| c.is_ascii_hexdigit())
-        {
-            commitish.to_ascii_lowercase()
-        } else {
-            parse_sha_from_title(&payload.name)
-                .ok_or_else(|| "release payload did not include a commit SHA".to_string())?
-        };
+        // GitHub keeps the original target_commitish when the rolling tag moves.
+        let remote_sha = parse_sha_from_title(&payload.name)
+            .or_else(|| {
+                ((7..=40).contains(&commitish.len())
+                    && commitish.bytes().all(|c| c.is_ascii_hexdigit()))
+                .then(|| commitish.to_ascii_lowercase())
+            })
+            .ok_or_else(|| "release payload did not include a commit SHA".to_string())?;
         let short_sha: String = remote_sha.chars().take(7).collect();
 
         if is_same_commit(local_sha, &remote_sha) {
@@ -613,6 +621,48 @@ mod native {
             .spawn()
             .map_err(|e| format!("failed to relaunch {}: {e}", exe.display()))?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod release_tests {
+        use super::*;
+        #[test]
+        #[ignore = "requires live GitHub release access"]
+        fn live_desktop_update_check() {
+            let CheckOutcome::Available(info) =
+                fetch_update_info(DEFAULT_UPDATE_URL, BUILD_TARGET, "dev").unwrap()
+            else {
+                panic!("missing release")
+            };
+            let sums = get_text(info.checksums_url.as_deref().unwrap(), 30).unwrap();
+            let name = info.asset_name.as_deref().unwrap();
+            let digest = parse_checksum_for_asset(&sums, name).unwrap();
+            let bytes = get_bytes(info.asset_url.as_deref().unwrap(), 180).unwrap();
+            verify_sha256(&bytes, &digest).unwrap();
+            println!("{} {name} checksum OK", info.short_sha);
+            assert!(matches!(
+                fetch_update_info(DEFAULT_UPDATE_URL, BUILD_TARGET, &info.sha).unwrap(),
+                CheckOutcome::UpToDate(_)
+            ));
+        }
+
+        #[test]
+        fn rolling_release_uses_published_build_not_original_target() {
+            let json = r#"{"tag_name":"prerelease","name":"Pre-release (8dfb62b)","target_commitish":"3dfa41eb9a82d97ac50f2fd3074f4a3ab9cb5b91","assets":[{"name":"lunacy-windows-x86_64-setup.exe","browser_download_url":"setup"},{"name":"lunacy-windows-x86_64.zip","browser_download_url":"zip"},{"name":"SHA256SUMS.txt","browser_download_url":"sums"}]}"#;
+            let target = "x86_64-pc-windows-msvc";
+            assert!(matches!(
+                parse_update_info(json, target, "8dfb62b3314152d01860980a5d2e7a8e8012c5bc")
+                    .unwrap(),
+                CheckOutcome::UpToDate(_)
+            ));
+            let CheckOutcome::Available(info) = parse_update_info(json, target, "3dfa41e").unwrap()
+            else {
+                panic!("missing upgrade")
+            };
+            assert_eq!(info.short_sha, "8dfb62b");
+            assert_eq!(info.asset_url.as_deref(), Some("zip"));
+            assert_eq!(info.checksums_url.as_deref(), Some("sums"));
+        }
     }
 }
 

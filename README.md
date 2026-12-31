@@ -99,11 +99,14 @@ flowchart LR
 
 Rolling builds for **Linux (`x86_64`)**, **Windows (`x86_64`)**, and the **Web WASM bundle** are published to the [`prerelease`](https://github.com/teppyboy/lunacy/releases/tag/prerelease) release with `SHA256SUMS.txt`:
 
-| Target | Archive | Contents |
+| Target | Download | Contents |
 | --- | --- | --- |
 | Linux `x86_64` | `lunacy-linux-x86_64.tar.gz` | `lunacy`, `lunacy-ui`, `web/`, `config.example.toml`, `README.md`, `contrib/lunacy.service`, `contrib/lunacy.desktop`, `icons/` |
+| Windows `x86_64` | `lunacy-windows-x86_64-setup.exe` | Desktop UI only, with a Start menu shortcut |
 | Windows `x86_64` | `lunacy-windows-x86_64.zip` | `lunacy.exe`, `lunacy-ui.exe`, `web/`, `config.example.toml`, `README.md` |
 | Web (`wasm32`) | `lunacy-web.tar.gz` | Static WebGPU UI files (`apps/lunacy-ui/dist/`) for `[server] web_root` |
+
+On Windows, run setup to install **Lunacy UI** in `%LOCALAPPDATA%\Programs\Lunacy UI` without administrator rights. Connect to an existing daemon or download the ZIP to run one locally. To upgrade manually, close the UI and run the new installer. Uninstall from **Settings → Apps**; preferences, including any saved bearer token, remain in `%APPDATA%\lunacy\prefs.json`.
 
 > macOS pre-built archives are not published yet; build from source below.
 

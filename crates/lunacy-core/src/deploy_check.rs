@@ -335,9 +335,9 @@ fn check_project(
     // 3. Working tree cleanliness.
     if is_git_repo {
         match (dirty, project.checkout) {
-            (Some(true), Checkout::InPlace) => checks.push(CheckItem::error(
+            (Some(true), Checkout::InPlace) => checks.push(CheckItem::warn(
                 "Worktree",
-                "working tree is dirty; checkout = \"in-place\" will refuse to fast-forward",
+                "working tree is dirty; Lunacy retries checkout then builds in an isolated worktree",
             )),
             (Some(true), Checkout::None) => checks.push(CheckItem::warn(
                 "Worktree",
@@ -1080,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn dirty_worktree_in_place_is_error_and_none_is_warn() {
+    fn dirty_worktree_warns_for_in_place_and_none() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         init_git_repo(&repo, Some("https://github.com/owner/demo.git"));
@@ -1106,14 +1106,14 @@ mod tests {
         assert_eq!(res.projects[0].overall, "warn");
         assert_eq!(res.projects[0].git.dirty, Some(true));
 
-        // Dirty repo with checkout = "in-place" -> error
+        // In-place checkout can recover in an isolated worktree.
         cfg.projects[0].checkout = Checkout::InPlace;
         let res = build_deploy_checks(&cfg, &[], &state_dir, Os::Linux);
-        assert_eq!(res.projects[0].overall, "error");
+        assert_eq!(res.projects[0].overall, "warn");
         assert!(res.projects[0]
             .checks
             .iter()
-            .any(|c| c.label == "Worktree" && c.level == "error"));
+            .any(|c| c.label == "Worktree" && c.level == "warn"));
     }
 
     #[test]

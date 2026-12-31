@@ -187,10 +187,12 @@ fn prepare_checkout<'a>(
     sha: &str,
     run_id: &str,
     checkout_mode: Checkout,
-    state_dir: &Path,
-    git_lock: Option<&'a Mutex<()>>,
+    ctx: &Ctx<'a>,
+    deadline: Option<Instant>,
 ) -> Result<CheckedOut<'a>> {
     let repo = &project.repo_path;
+    let git_lock = ctx.repo_git_lock;
+    let state_dir = ctx.state_dir;
     match checkout_mode {
         Checkout::None => Ok(CheckedOut {
             workdir: repo.clone(),
@@ -198,16 +200,43 @@ fn prepare_checkout<'a>(
             git_lock,
         }),
         Checkout::InPlace => {
-            {
-                let _guard = git_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-                git::sync_checkout(repo, &project.remote, &project.branch, sha)
-                    .with_context(|| format!("updating {}", repo.display()))?;
+            for attempt in 1..=3 {
+                let result = {
+                    let _guard = git_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                    anyhow::ensure!(!is_cancelled(ctx), "checkout cancelled");
+                    anyhow::ensure!(
+                        deadline.is_none_or(|d| Instant::now() < d),
+                        "checkout timed out"
+                    );
+                    git::sync_checkout(repo, &project.remote, &project.branch, sha)
+                };
+                match result {
+                    Ok(()) => {
+                        return Ok(CheckedOut {
+                            workdir: repo.clone(),
+                            worktree: None,
+                            git_lock,
+                        })
+                    }
+                    Err(e) if e.is::<git::DirtyCheckout>() => {}
+                    Err(e) => {
+                        return Err(e).with_context(|| format!("updating {}", repo.display()))
+                    }
+                }
+                if attempt == 3 {
+                    break;
+                }
+                log::warn!("[{run_id}] dirty checkout; retrying in {attempt}s");
+                let until = Instant::now() + Duration::from_secs(attempt);
+                while Instant::now() < until
+                    && !is_cancelled(ctx)
+                    && deadline.is_none_or(|d| Instant::now() < d)
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
-            Ok(CheckedOut {
-                workdir: repo.clone(),
-                worktree: None,
-                git_lock,
-            })
+            log::warn!("[{run_id}] checkout still dirty after 3 attempts; using isolated worktree at {sha}");
+            prepare_checkout(project, sha, run_id, Checkout::Worktree, ctx, deadline)
         }
         Checkout::Worktree => {
             let checkouts_dir = state_dir.join("checkouts");
@@ -218,6 +247,11 @@ fn prepare_checkout<'a>(
             let path = tmp.path().join(worktree_leaf_name(run_id));
             {
                 let _guard = git_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                anyhow::ensure!(!is_cancelled(ctx), "checkout cancelled");
+                anyhow::ensure!(
+                    deadline.is_none_or(|d| Instant::now() < d),
+                    "checkout timed out"
+                );
                 git::add_worktree(repo, &path, sha)?;
             }
             Ok(CheckedOut {
@@ -377,26 +411,24 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
         project.checkout
     };
 
-    let checkout = match prepare_checkout(
-        project,
-        sha,
-        &run.id,
-        checkout_mode,
-        ctx.state_dir,
-        ctx.repo_git_lock,
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            log::error!("[{}] checkout failed: {e:#}", project.name);
-            run.status = RunStatus::Error;
-            run.failed_step = Some(format!("checkout: {e:#}"));
-            for step in run.steps.iter_mut() {
-                step.status = StepStatus::Skipped;
+    let checkout =
+        match prepare_checkout(project, sha, &run.id, checkout_mode, ctx, pipeline_deadline) {
+            Ok(c) => c,
+            Err(e) => {
+                if is_cancelled(ctx) {
+                    run.status = RunStatus::Cancelled;
+                } else {
+                    log::error!("[{}] checkout failed: {e:#}", project.name);
+                    run.status = RunStatus::Error;
+                    run.failed_step = Some(format!("checkout: {e:#}"));
+                }
+                for step in run.steps.iter_mut() {
+                    step.status = StepStatus::Skipped;
+                }
+                finish(ctx, &mut run, repo.as_deref(), discord.as_ref());
+                return run;
             }
-            finish(ctx, &mut run, repo.as_deref(), discord.as_ref());
-            return run;
-        }
-    };
+        };
     if is_cancelled(ctx) {
         run.status = RunStatus::Cancelled;
         for step in run.steps.iter_mut() {

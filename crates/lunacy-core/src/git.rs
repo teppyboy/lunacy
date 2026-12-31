@@ -268,6 +268,17 @@ pub fn remote_url(repo: &Path, remote: &str) -> Option<String> {
     git(repo, &["config", "--get", &format!("remote.{remote}.url")]).ok()
 }
 
+#[derive(Debug)]
+pub(crate) struct DirtyCheckout;
+
+impl std::fmt::Display for DirtyCheckout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("working tree is dirty; refusing to overwrite local changes")
+    }
+}
+
+impl std::error::Error for DirtyCheckout {}
+
 pub fn is_dirty(repo: &Path) -> Result<bool> {
     let out = git(repo, &["status", "--porcelain", "--untracked-files=normal"])?;
     Ok(!out.is_empty())
@@ -307,7 +318,7 @@ pub fn sync_checkout(repo: &Path, remote: &str, branch: &str, sha: &str) -> Resu
         bail!("refusing to rewind a different branch or deploy a stale commit");
     }
     if is_dirty(repo)? {
-        bail!("working tree is dirty; refusing to follow rewritten history");
+        bail!(DirtyCheckout);
     }
     git(
         repo,
@@ -327,10 +338,7 @@ pub fn fast_forward(repo: &Path, remote: &str, branch: &str, sha: &str) -> Resul
     ensure_valid_ref(branch, "git branch")?;
     ensure_valid_sha(sha)?;
     if is_dirty(repo)? {
-        bail!(
-            "worktree at {} is dirty; refusing to fast-forward",
-            repo.display()
-        );
+        bail!(DirtyCheckout);
     }
     let head = rev_parse(repo, "HEAD")?;
     if head == sha {

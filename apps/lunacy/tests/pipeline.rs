@@ -416,27 +416,60 @@ fn in_place_follows_rewritten_upstream_but_not_a_stale_target() {
 }
 
 #[test]
-fn in_place_checkout_refuses_a_dirty_worktree() {
+fn dirty_checkout_retries_then_builds_once_in_a_clean_worktree() {
     let fx = common::Fixture::new();
-    let state = tempfile::tempdir().expect("state");
-    let state_dir = state.path().to_path_buf();
-    let sha = fx.commit("a.txt", "seven\n", "test: dirty");
-    let _ = &sha;
-    let cfg = config(&fx, &state_dir);
-
-    // An untracked file makes the worktree dirty.
-    std::fs::write(fx.work.join("untracked.txt"), "x").expect("write");
-    let mut p = project(&fx, &state_dir, "true");
-    p.checkout = Checkout::InPlace;
-
-    lunacy::git::fetch(&p.repo_path, "origin", "master").expect("fetch");
-    let run = run_pipeline(&cfg, &state_dir, &p, &sha);
-    assert_eq!(run.status, RunStatus::Error, "{:?}", run.steps);
-    assert!(
-        run.failed_step.as_deref().unwrap_or("").contains("dirty"),
-        "got {:?}",
-        run.failed_step
+    let state = tempfile::tempdir().unwrap();
+    let sha = fx.commit("a.txt", "committed", "first");
+    let cfg = config(&fx, state.path());
+    std::fs::write(fx.work.join("a.txt"), "local").unwrap();
+    std::fs::write(fx.work.join("untracked.txt"), "keep").unwrap();
+    let mut p = project(
+        &fx,
+        state.path(),
+        r#"test "$(git rev-parse HEAD)" = "$LUNACY_SHA" && test "$(cat a.txt)" = committed && test ! -e untracked.txt && test -f .git"#,
     );
+    p.checkout = Checkout::InPlace;
+    let marker = state.path().join("published");
+    p.deploy = vec![shell_step(
+        "Publish",
+        &format!("test -f .git && printf x >> '{}'", marker.display()),
+    )];
+    let run = run_pipeline(&cfg, state.path(), &p, &sha);
+    assert_eq!(run.status, RunStatus::Success, "{:?}", run.failed_step);
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "x");
+    assert_eq!(
+        std::fs::read_to_string(fx.work.join("a.txt")).unwrap(),
+        "local"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.work.join("untracked.txt")).unwrap(),
+        "keep"
+    );
+    assert_eq!(
+        std::fs::read_dir(state.path().join("checkouts"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn transient_dirty_checkout_retries_in_place() {
+    let fx = common::Fixture::new();
+    let state = tempfile::tempdir().unwrap();
+    let sha = fx.commit("a.txt", "v1", "first");
+    let cfg = config(&fx, state.path());
+    let mut p = project(&fx, state.path(), "test -d .git");
+    p.checkout = Checkout::InPlace;
+    let tmp = fx.work.join("temporary");
+    std::fs::write(&tmp, "temporary").unwrap();
+    let cleanup = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        std::fs::remove_file(tmp).unwrap();
+    });
+    let run = run_pipeline(&cfg, state.path(), &p, &sha);
+    cleanup.join().unwrap();
+    assert_eq!(run.status, RunStatus::Success, "{:?}", run.failed_step);
 }
 
 #[test]

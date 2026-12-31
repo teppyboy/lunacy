@@ -133,8 +133,25 @@ deploy_refs=['master']
 name='publish'
 run='test "$LUNACY_CI_DIR" = "$LUNACY_ARTIFACT_DIR" && cat "$LUNACY_ARTIFACT_DIR/dist/index.html" >> deployed'
 "#,state.path().display(),fx.work.display())).unwrap();
+    // A dirty in-place checkout must not consume the Actions claim without deploying.
+    let dirty = !manual && !rerun && !broken_remote;
+    if dirty {
+        std::fs::write(fx.work.join("README"), "local edit").unwrap();
+    }
     for start in 0..2 {
         let mut config = Config::load(&path).unwrap();
+        if dirty {
+            let p = &mut config.projects[0];
+            p.checkout = lunacy::config::Checkout::InPlace;
+            let marker = fx
+                .work
+                .join("deployed")
+                .to_string_lossy()
+                .replace('\\', "/");
+            p.deploy[0].run = Some(format!(
+                r#"test -f .git && test "$(cat README)" = demo && cat "$LUNACY_ARTIFACT_DIR/dist/index.html" >> '{marker}'"#
+            ));
+        }
         if broken_remote {
             config.projects[0].checkout = lunacy::config::Checkout::InPlace;
             if start == 0 {
@@ -252,6 +269,12 @@ run='test "$LUNACY_CI_DIR" = "$LUNACY_ARTIFACT_DIR" && cat "$LUNACY_ARTIFACT_DIR
         }
         std::thread::sleep(Duration::from_millis(500));
         daemon.shutdown();
+    }
+    if dirty {
+        assert_eq!(
+            std::fs::read_to_string(fx.work.join("README")).unwrap(),
+            "local edit"
+        );
     }
     if broken_remote {
         assert_eq!(

@@ -1139,9 +1139,31 @@ fn spawn_spec_task(
                     project.name,
                     run.id
                 );
+                // Keep the claim free so the next verified poll can recover after Git is fixed.
+                let root = shared.lock().expect("shared").state_dir.clone();
+                let id = run.history_id(&project.name);
+                if let Some(mut row) = crate::model::find_run(&root, &project.name, &id)
+                    .filter(|r| !r.deploy_only && !r.status.is_final())
+                {
+                    row.status = RunStatus::Error;
+                    row.finished_at = Some(crate::model::now_secs());
+                    row.failed_step = Some("Deployment preparation failed. Check git fetch, branch history and daemon logs.".into());
+                    publish_workflow(shared, &root, row);
+                }
                 false
             })
         });
+        if claimed && pipeline::is_default_branch_ref(&project, &run.branch) {
+            if let Some(p) = shared
+                .lock()
+                .expect("shared")
+                .projects
+                .iter_mut()
+                .find(|p| p.name == project.name)
+            {
+                p.upstream_sha = Some(run.sha.clone());
+            }
+        }
         if !claimed || cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
             release_reserved_slot_shared(shared, &project.name, slot);
             return;
@@ -1196,10 +1218,7 @@ fn record_workflow(
     trigger: Trigger,
 ) {
     let action = &update.run;
-    let (root, ws) = {
-        let s = shared.lock().expect("shared");
-        (s.state_dir.clone(), s.ws.clone())
-    };
+    let root = shared.lock().expect("shared").state_dir.clone();
     if action_claim_path(&root, name, repo, action.workflow_id, action.id).exists() {
         return;
     }
@@ -1243,7 +1262,12 @@ fn record_workflow(
     if status == RunStatus::Success {
         row.deploy_skipped_reason = Some("CI passed on an older commit".into());
     }
-    if let Err(err) = crate::model::persist_run(&root, &row) {
+    publish_workflow(shared, &root, row);
+}
+
+fn publish_workflow(shared: &Arc<Mutex<Shared>>, root: &Path, row: Run) {
+    let name = row.project.as_str();
+    if let Err(err) = crate::model::persist_run(root, &row) {
         log::warn!("[{name}] cannot save workflow history: {err}");
         return;
     }
@@ -1256,6 +1280,7 @@ fn record_workflow(
             p.last_run = Some(row.clone());
         }
     }
+    let ws = s.ws.clone();
     drop(s);
     ws.emit_run_updated(&row);
     ws.emit_projects_updated();
@@ -2529,7 +2554,7 @@ fn execute_spec_with_slot(
                         p.upstream_sha.as_deref(),
                     );
                     if should_advance && (run.trigger == Trigger::Poll || run.status.is_final()) {
-                        Some(p.last_sha.clone())
+                        Some((p.last_sha.clone(), p.upstream_sha.clone()))
                     } else {
                         None
                     }
@@ -2539,14 +2564,16 @@ fn execute_spec_with_slot(
             } else {
                 None
             };
-            if let Some(existing_last) = maybe_check {
-                let is_older = existing_last.as_deref().is_some_and(|ex| {
-                    is_strict_ancestor_locked(&repo_path, &run.sha, ex, &repo_git_lock)
-                });
+            if let Some((existing_last, upstream)) = maybe_check {
+                // A force-push can make an ancestor the actual branch tip again.
+                let is_older = upstream.as_ref() != Some(&run.sha)
+                    && existing_last.as_deref().is_some_and(|ex| {
+                        is_strict_ancestor_locked(&repo_path, &run.sha, ex, &repo_git_lock)
+                    });
                 if !is_older {
                     if let Ok(mut s) = shared.lock() {
                         if let Some(p) = s.projects.iter_mut().find(|p| p.name == run.project) {
-                            if p.last_sha == existing_last {
+                            if p.last_sha == existing_last && p.upstream_sha == upstream {
                                 p.last_sha = Some(run.sha.clone());
                             }
                         }
@@ -2630,14 +2657,15 @@ fn execute_spec_with_slot(
                 cur_up.as_deref(),
             );
             let can_advance = prelim
-                && !cur_last.as_deref().is_some_and(|ex| {
-                    is_strict_ancestor_locked(&project.repo_path, &run.sha, ex, repo_git_lock)
-                });
+                && (cur_up.as_ref() == Some(&run.sha)
+                    || !cur_last.as_deref().is_some_and(|ex| {
+                        is_strict_ancestor_locked(&project.repo_path, &run.sha, ex, repo_git_lock)
+                    }));
 
             let mut retry = false;
             let result = if let Ok(mut s) = shared.lock() {
                 if let Some(p) = s.projects.iter_mut().find(|p| p.name == project.name) {
-                    if p.last_sha != cur_last {
+                    if p.last_sha != cur_last || p.upstream_sha != cur_up {
                         retry = true;
                         (false, false)
                     } else {

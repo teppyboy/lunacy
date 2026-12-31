@@ -144,7 +144,8 @@ fn ensure_valid_rev(rev: &str) -> Result<()> {
 pub fn fetch(repo: &Path, remote: &str, branch: &str) -> Result<()> {
     ensure_valid_ref(remote, "git remote")?;
     ensure_valid_ref(branch, "git branch")?;
-    let refspec = format!("{branch}:refs/remotes/{remote}/{branch}");
+    // Only the remote-tracking ref follows force-pushes; never force-update a local branch here.
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
     git_bounded(
         repo,
         &["fetch", "--quiet", "--", remote, &refspec],
@@ -292,6 +293,32 @@ pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool
 
 pub fn current_branch(repo: &Path) -> Option<String> {
     git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()
+}
+
+/// Follow a rewritten branch only when the target matches its fetched tip.
+pub fn sync_checkout(repo: &Path, remote: &str, branch: &str, sha: &str) -> Result<()> {
+    ensure_valid_sha(sha)?;
+    let head = rev_parse(repo, "HEAD")?;
+    if head == sha || is_ancestor(repo, &head, sha)? {
+        return fast_forward(repo, remote, branch, sha);
+    }
+    if upstream_sha(repo, remote, branch)? != sha || current_branch(repo).as_deref() != Some(branch)
+    {
+        bail!("refusing to rewind a different branch or deploy a stale commit");
+    }
+    if is_dirty(repo)? {
+        bail!("working tree is dirty; refusing to follow rewritten history");
+    }
+    git(
+        repo,
+        &["update-ref", &format!("refs/lunacy-backup/{head}"), &head],
+    )?;
+    // Unlike reset --hard, refuse to overwrite ignored files such as production .env.
+    git(
+        repo,
+        &["checkout", "--no-overwrite-ignore", "-B", branch, sha],
+    )?;
+    Ok(())
 }
 
 /// Fast-forward the checkout at `repo` to `sha`; fails if that is not a fast-forward.

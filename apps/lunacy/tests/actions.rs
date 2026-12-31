@@ -18,23 +18,33 @@ use std::{
 
 #[test]
 fn poll_and_webhook_deploy_exact_artifact_once_across_restart() {
-    exercise(false, false);
+    exercise(false, false, false);
 }
 
 #[test]
 fn rerun_during_download_blocks_deploy() {
-    exercise(true, false);
+    exercise(true, false, false);
 }
 
 #[test]
 fn operator_can_retry_failed_artifact_download_and_redeploy_verified_run() {
-    exercise(false, true);
+    exercise(false, true, false);
 }
 
-fn exercise(rerun: bool, manual: bool) {
+#[test]
+fn failed_fetch_ends_queue_and_can_recover_after_remote_is_fixed() {
+    exercise(false, false, true);
+}
+
+fn exercise(rerun: bool, manual: bool, broken_remote: bool) {
     let fx = common::Fixture::new();
-    let sha = fx.commit("README", "demo", "first");
     let state = tempfile::tempdir().unwrap();
+    let sha = fx.commit("README", "demo", "first");
+    if broken_remote {
+        let newer = fx.commit("README", "newer", "newer");
+        lunacy::model::write_last_sha(state.path(), "demo", &newer).unwrap();
+        common::run(&fx.bare, &["update-ref", "refs/heads/master", &sha]);
+    }
     let api = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let addr = api.server_addr();
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -52,6 +62,7 @@ fn exercise(rerun: bool, manual: bool) {
     let stale = Arc::new(AtomicBool::new(false));
     let moved = stale.clone();
     let mut fail_download = manual;
+    let expected = sha.clone();
     let server = std::thread::spawn(move || {
         while !done.load(Ordering::Relaxed) {
             let Some(req) = api.recv_timeout(Duration::from_millis(50)).unwrap() else {
@@ -123,7 +134,14 @@ name='publish'
 run='test "$LUNACY_CI_DIR" = "$LUNACY_ARTIFACT_DIR" && cat "$LUNACY_ARTIFACT_DIR/dist/index.html" >> deployed'
 "#,state.path().display(),fx.work.display())).unwrap();
     for start in 0..2 {
-        let mut daemon = Daemon::new(path.clone(), Config::load(&path).unwrap());
+        let mut config = Config::load(&path).unwrap();
+        if broken_remote {
+            config.projects[0].checkout = lunacy::config::Checkout::InPlace;
+            if start == 0 {
+                config.projects[0].remote = "missing".into();
+            }
+        }
+        let mut daemon = Daemon::new(path.clone(), config);
         daemon.reconcile();
         if start == 0 {
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -148,10 +166,18 @@ run='test "$LUNACY_CI_DIR" = "$LUNACY_ARTIFACT_DIR" && cat "$LUNACY_ARTIFACT_DIR
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let runs = list_runs(state.path(), "demo", 5);
-            if let Some(run) = runs.first().filter(|r| r.status.is_final()) {
+            if let Some(run) = runs.first().filter(|r| {
+                r.status.is_final()
+                    && !(broken_remote && start == 1 && r.status == RunStatus::Error)
+            }) {
+                if broken_remote && start == 0 {
+                    assert!(run.finished_at.is_some());
+                    assert!(run.failed_step.as_deref().unwrap().contains("fetch"));
+                    assert!(!fx.work.join("deployed").exists());
+                }
                 assert_eq!(
                     run.status,
-                    if rerun || (manual && start == 0) {
+                    if rerun || ((manual || broken_remote) && start == 0) {
                         RunStatus::Error
                     } else {
                         RunStatus::Success
@@ -226,6 +252,12 @@ run='test "$LUNACY_CI_DIR" = "$LUNACY_ARTIFACT_DIR" && cat "$LUNACY_ARTIFACT_DIR
         }
         std::thread::sleep(Duration::from_millis(500));
         daemon.shutdown();
+    }
+    if broken_remote {
+        assert_eq!(
+            lunacy::model::read_last_sha(state.path(), "demo"),
+            Some(expected)
+        );
     }
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();

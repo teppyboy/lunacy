@@ -280,6 +280,8 @@ Lunacy checks GitHub's API, not just the payload. Only a successful, completed f
 
 List exact artifact names, omit `[[project.ci]]` and use only shell deploy steps. Each artifact extracts into its own directory under `LUNACY_ARTIFACT_DIR`. For example, the root of the `web` upload becomes `web/`. In this mode `LUNACY_CI_DIR` points to the same artifact root, not a source checkout.
 
+After a force-push, Lunacy follows the fetched branch tip even if it diverges or moves back to an older commit. With `checkout = "in-place"`, a non-fast-forward update requires a clean checkout on the configured branch and saves the old tip under `refs/lunacy-backup/<sha>`. Use `worktree` to leave the local branch untouched. Actions still requires a successful eligible workflow for the current head; moving a branch does not reset prior deployment claims.
+
 Automatic deployment is **at most once** per project and workflow run ID. Keep the daemon state directory persistent across restarts. Duplicate deliveries and polls do not retry a claimed run, even if deployment fails or the daemon stops midway. To retry a failed deployment or redeploy a successful one, use **Retry** or **Force deploy** on the specific run. Both reverify the original workflow and current branch head and download the artifacts again. Neither reruns CI nor overrides failed checks. A manual deployment creates a separate history entry; inspect any partial effects before retrying.
 
 ## Platform & Service Guides

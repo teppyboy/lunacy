@@ -200,8 +200,8 @@ fn prepare_checkout<'a>(
         Checkout::InPlace => {
             {
                 let _guard = git_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-                git::fast_forward(repo, &project.remote, &project.branch, sha)
-                    .with_context(|| format!("fast-forwarding {}", repo.display()))?;
+                git::sync_checkout(repo, &project.remote, &project.branch, sha)
+                    .with_context(|| format!("updating {}", repo.display()))?;
             }
             Ok(CheckedOut {
                 workdir: repo.clone(),

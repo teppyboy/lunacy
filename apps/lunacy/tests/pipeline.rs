@@ -381,6 +381,41 @@ fn reporting_is_disabled_without_token_or_webhook() {
 }
 
 #[test]
+fn in_place_follows_rewritten_upstream_but_not_a_stale_target() {
+    let fx = common::Fixture::new();
+    let state = tempfile::tempdir().unwrap();
+    let base = fx.commit("a.txt", "base", "base");
+    let old = fx.commit("a.txt", "old", "old");
+    let cfg = config(&fx, state.path());
+    let mut p = project(
+        &fx,
+        state.path(),
+        r#"test "$(git rev-parse HEAD)" = "$LUNACY_SHA""#,
+    );
+    p.checkout = Checkout::InPlace;
+    common::run(&fx.work, &["checkout", "--detach", &base]);
+    std::fs::write(fx.work.join("a.txt"), "rewritten").unwrap();
+    common::run(&fx.work, &["commit", "-am", "rewrite"]);
+    let rewritten = lunacy::git::rev_parse(&fx.work, "HEAD").unwrap();
+    common::run(&fx.work, &["push", "origin", "HEAD:refs/heads/rewrite"]);
+    common::run(&fx.work, &["checkout", "master"]);
+    for (target, previous) in [(&rewritten, &old), (&base, &rewritten)] {
+        common::run(&fx.bare, &["update-ref", "refs/heads/master", target]);
+        lunacy::git::fetch(&fx.work, "origin", "master").unwrap();
+        let run = run_pipeline(&cfg, state.path(), &p, target);
+        assert_eq!(run.status, RunStatus::Success, "{:?}", run.failed_step);
+        assert_eq!(lunacy::git::rev_parse(&fx.work, "HEAD").unwrap(), *target);
+        if target == &rewritten {
+            assert!(lunacy::git::sync_checkout(&fx.work, "origin", "master", &old).is_err());
+        }
+        assert_eq!(
+            lunacy::git::rev_parse(&fx.work, &format!("refs/lunacy-backup/{previous}")).unwrap(),
+            *previous
+        );
+    }
+}
+
+#[test]
 fn in_place_checkout_refuses_a_dirty_worktree() {
     let fx = common::Fixture::new();
     let state = tempfile::tempdir().expect("state");
@@ -1358,6 +1393,8 @@ fn project_github_enabled_false_suppresses_github_reporting() {
         while !stop_clone.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // Windows inherits nonblocking mode from the listener.
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                         .ok();
@@ -1483,6 +1520,8 @@ fn pipeline_respects_discord_enabled_false_and_notify_on_failures() {
         while !stop_clone.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // Windows inherits nonblocking mode from the listener.
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                         .ok();
@@ -1591,6 +1630,8 @@ fn pipeline_notify_on_start_fires_while_finish_skipped_on_success_with_notify_on
         while !stop_clone.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // Windows inherits nonblocking mode from the listener.
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                         .ok();

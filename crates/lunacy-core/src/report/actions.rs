@@ -11,6 +11,7 @@ use ureq::http::{Response, Uri};
 pub struct ActionsRun {
     pub id: u64,
     pub workflow_id: u64,
+    pub attempt: u64,
     pub sha: String,
     pub branch: String,
     pub created_at: u64,
@@ -18,7 +19,12 @@ pub struct ActionsRun {
 
 impl ActionsRun {
     pub fn history_id(&self, project: &str) -> String {
-        format!("{project}-{}-gh-{}", self.created_at, self.id)
+        let id = format!("{project}-{}-gh-{}", self.created_at, self.id);
+        if self.attempt == 1 {
+            id
+        } else {
+            format!("{id}-attempt-{}", self.attempt)
+        }
     }
 }
 
@@ -84,7 +90,7 @@ fn matching_run(body: &Value, repo: &str, cfg: &GithubActionsCfg) -> Option<Acti
     let sha = body["head_sha"].as_str()?;
     if body["event"] != "push"
         || body["id"].as_u64()? == 0
-        || body["run_attempt"] != 1
+        || body["run_attempt"].as_u64()? == 0
         || body["path"] != format!(".github/workflows/{}", cfg.workflow)
         || !body["repository"]["full_name"]
             .as_str()?
@@ -103,7 +109,12 @@ fn matching_run(body: &Value, repo: &str, cfg: &GithubActionsCfg) -> Option<Acti
         workflow_id: body["workflow_id"].as_u64()?,
         sha: sha.into(),
         branch: branch.into(),
-        created_at: timestamp(&body["created_at"]).unwrap_or_default(),
+        attempt: body["run_attempt"].as_u64()?,
+        created_at: if body["run_attempt"] == 1 {
+            timestamp(&body["created_at"]).unwrap_or_default()
+        } else {
+            timestamp(&body["run_started_at"])?
+        },
     })
 }
 
@@ -121,11 +132,12 @@ fn segment(s: &str) -> String {
 }
 
 // Never format transport errors directly: they may contain a signed download URL.
-fn download_error(err: ureq::Error) -> anyhow::Error {
+fn download_error(err: &ureq::Error) -> anyhow::Error {
     match err {
         ureq::Error::BodyExceedsLimit(bytes) => {
             anyhow!("Download exceeds remaining compressed size limit ({bytes} bytes)")
         }
+        ureq::Error::StatusCode(code) => anyhow!("GitHub artifact download returned HTTP {code}"),
         ureq::Error::Timeout(_) => anyhow!("Artifact download timed out"),
         ureq::Error::Io(e) => anyhow!("Artifact download interrupted ({:?})", e.kind()),
         _ => anyhow!("Artifact download failed"),
@@ -134,10 +146,21 @@ fn download_error(err: ureq::Error) -> anyhow::Error {
 
 impl Github {
     fn actions_get(&self, repo: &str, path: &str) -> Result<Response<ureq::Body>> {
+        self.actions_request(repo, path)?
+            .call()
+            .map_err(|_| anyhow!("GitHub Actions request failed"))
+    }
+
+    fn actions_request(
+        &self,
+        repo: &str,
+        path: &str,
+    ) -> Result<ureq::RequestBuilder<ureq::typestate::WithoutBody>> {
         let token = self
             .bearer(repo)
             .map_err(|_| anyhow!("GitHub Actions authentication failed"))?;
-        self.agent
+        Ok(self
+            .agent
             .get(format!("{}/repos/{repo}/{path}", self.api_url))
             .header("User-Agent", "lunacy")
             .header("Accept", "application/vnd.github+json")
@@ -145,9 +168,7 @@ impl Github {
             .header("Authorization", format!("Bearer {token}"))
             .config()
             .max_redirects(0)
-            .build()
-            .call()
-            .map_err(|_| anyhow!("GitHub Actions request failed"))
+            .build())
     }
 
     fn actions_json(&self, repo: &str, path: &str) -> Result<Value> {
@@ -171,6 +192,43 @@ impl Github {
             .as_str()
             .context("Missing GitHub branch head")?
             .into())
+    }
+
+    pub fn failed_action(
+        &self,
+        repo: &str,
+        cfg: &GithubActionsCfg,
+        id: u64,
+    ) -> Result<Option<ActionsRun>> {
+        let body = self.actions_json(repo, &format!("actions/runs/{id}"))?;
+        let Some(run) = matching_run(&body, repo, cfg) else {
+            return Ok(None);
+        };
+        Ok((run.id == id
+            && body["status"] == "completed"
+            && matches!(body["conclusion"].as_str(), Some("failure" | "timed_out"))
+            && self.branch_head(repo, &run.branch)? == run.sha)
+            .then_some(run))
+    }
+
+    pub fn rerun_workflow(&self, repo: &str, id: u64) -> Result<u16> {
+        let token = self.bearer(repo)?;
+        let response = self
+            .agent
+            .post(format!(
+                "{}/repos/{repo}/actions/runs/{id}/rerun",
+                self.api_url
+            ))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("User-Agent", "lunacy")
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .config()
+            .max_redirects(0)
+            .build()
+            .send("")
+            .map_err(|_| anyhow!("Workflow retry request failed"))?;
+        Ok(response.status().as_u16())
     }
 
     pub fn verified_action(
@@ -252,7 +310,36 @@ impl Github {
     }
 
     fn artifact_zip(&self, repo: &str, id: u64, limit: u64) -> Result<Vec<u8>> {
-        let mut response = self.actions_get(repo, &format!("actions/artifacts/{id}/zip"))?;
+        let mut delays = [250, 500].into_iter();
+        loop {
+            let err = match self.artifact_attempt(repo, id, limit) {
+                Ok(bytes) => return Ok(bytes),
+                Err(err) => err,
+            };
+            let Some(source) = err.downcast_ref::<ureq::Error>() else {
+                return Err(err);
+            };
+            let Some(delay) = delays.next() else {
+                return Err(download_error(source));
+            };
+            if !matches!(
+                source,
+                ureq::Error::Timeout(_)
+                    | ureq::Error::Io(_)
+                    | ureq::Error::ConnectionFailed
+                    | ureq::Error::HostNotFound
+                    | ureq::Error::StatusCode(408 | 500 | 502..=504)
+            ) {
+                return Err(download_error(source));
+            }
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+    }
+
+    fn artifact_attempt(&self, repo: &str, id: u64, limit: u64) -> Result<Vec<u8>> {
+        let mut response = self
+            .actions_request(repo, &format!("actions/artifacts/{id}/zip"))?
+            .call()?;
         if response.status() == 302 {
             // Signed storage URL: never forward credentials or log the URL, even on failure.
             let uri = response
@@ -270,23 +357,21 @@ impl Github {
                 .agent
                 .get(uri)
                 .config()
-                .timeout_global(Some(Duration::from_secs(600)))
+                .timeout_global(Some(Duration::from_secs(3600)))
+                .timeout_connect(Some(Duration::from_secs(30)))
+                .timeout_per_read(Some(Duration::from_secs(90)))
                 .max_redirects(0)
                 .build()
-                .call()
-                .map_err(download_error)?;
+                .call()?;
         }
-        ensure!(
-            response.status() == 200,
-            "GitHub artifact download returned HTTP {}",
-            response.status()
-        );
-        response
+        if response.status() != 200 {
+            return Err(ureq::Error::StatusCode(response.status().as_u16()).into());
+        }
+        Ok(response
             .body_mut()
             .with_config()
             .limit(limit)
-            .read_to_vec()
-            .map_err(download_error)
+            .read_to_vec()?)
     }
 
     pub fn download_actions(
@@ -318,17 +403,28 @@ impl Github {
                 else {
                     continue;
                 };
+                // The artifacts endpoint spans all attempts of a workflow run.
+                if run.attempt > 1
+                    && timestamp(&item["created_at"]).context("Missing retry artifact timestamp")?
+                        <= run.created_at
+                {
+                    continue;
+                }
                 ensure!(item["expired"] == false, "Expired GitHub artifact");
                 let id = item["id"].as_u64().context("Missing GitHub artifact ID")?;
+                let size = item["size_in_bytes"]
+                    .as_u64()
+                    .context("Missing GitHub artifact size")?;
+                let digest = match &item["digest"] {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    _ => anyhow::bail!("Invalid GitHub artifact digest"),
+                };
                 ensure!(
-                    ids.insert(name, id).is_none(),
+                    ids.insert(name, (id, size, digest)).is_none(),
                     "Ambiguous GitHub artifact name"
                 );
-                advertised = advertised.saturating_add(
-                    item["size_in_bytes"]
-                        .as_u64()
-                        .context("Missing GitHub artifact size")?,
-                );
+                advertised = advertised.saturating_add(size);
             }
             if items.len() < 100 || body["total_count"].as_u64() == Some(page * 100) {
                 break;
@@ -352,9 +448,26 @@ impl Github {
                     && Path::new(name).file_name() == Some(name.as_ref()),
                 "Unsafe GitHub artifact name"
             );
+            let (id, size, digest) = &ids[name];
             let bytes = self
-                .artifact_zip(repo, ids[name], compressed)
+                .artifact_zip(repo, *id, compressed.min(*size))
                 .with_context(|| format!("Downloading {name}"))?;
+            ensure!(
+                bytes.len() as u64 == *size,
+                "GitHub artifact size mismatch: {name}"
+            );
+            if let Some(expected) = digest {
+                use sha2::{Digest, Sha256};
+                use std::fmt::Write;
+                let mut actual = String::from("sha256:");
+                for byte in Sha256::digest(&bytes) {
+                    write!(actual, "{byte:02x}")?;
+                }
+                ensure!(
+                    actual.eq_ignore_ascii_case(expected),
+                    "GitHub artifact digest mismatch: {name}"
+                );
+            }
             compressed -= bytes.len() as u64;
             crate::archive::extract_bounded(
                 &bytes,
@@ -404,6 +517,10 @@ mod tests {
                 assert!(lines
                     .iter()
                     .any(|l| l.eq_ignore_ascii_case("authorization: Bearer ghp_test")));
+                if let Some(raw) = body.as_str().filter(|s| s.starts_with("HTTP/")) {
+                    stream.write_all(raw.as_bytes()).unwrap();
+                    continue;
+                }
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -423,6 +540,33 @@ mod tests {
         })
         .unwrap()
     }
+    #[test]
+    fn artifact_restarts_after_transient_status_and_truncated_body() {
+        let path = "/actions/artifacts/42/zip";
+        let gh = mock(vec![
+            (
+                path,
+                json!("HTTP/1.1 503 Busy\r\nConnection: close\r\n\r\n"),
+            ),
+            (
+                path,
+                json!("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\na"),
+            ),
+            (path, json!(1234)),
+        ]);
+        assert_eq!(gh.artifact_zip("o/r", 42, 4).unwrap(), b"1234");
+    }
+
+    #[test]
+    fn artifact_rejects_unsafe_redirect_without_disclosing_signature() {
+        let gh = mock(vec![(
+            "/actions/artifacts/42/zip",
+            json!("HTTP/1.1 302 Found\r\nLocation: http://example.org/?sig=secret\r\nConnection: close\r\n\r\n"),
+        )]);
+        let err = gh.artifact_zip("o/r", 42, 4).unwrap_err();
+        assert_eq!(format!("{err:#}"), "Unsafe GitHub artifact redirect");
+    }
+
     #[test]
     fn rejects_untrusted_runs() {
         for (field, value) in [
@@ -456,6 +600,31 @@ mod tests {
             .to_string()
             .contains("no longer trusted"));
     }
+    #[test]
+    fn artifact_checks_metadata_before_extraction() {
+        for (size, expected) in [(5, "size mismatch"), (4, "digest mismatch")] {
+            let gh = mock(vec![
+                ("/actions/runs/7", run()),
+                ("/branches/master", json!({"commit":{"sha":"a".repeat(40)}})),
+                (
+                    "/runs/7/artifacts?",
+                    json!({"artifacts":[{"id":42,"name":"dist","expired":false,"size_in_bytes":size,"digest":format!("sha256:{}", "0".repeat(64))}]}),
+                ),
+                ("/actions/artifacts/42/zip", json!(1234)),
+            ]);
+            let dir = tempfile::tempdir().unwrap();
+            let err = gh
+                .download_actions(
+                    "o/r",
+                    &cfg(),
+                    &trusted(&run(), "o/r", &cfg()).unwrap(),
+                    dir.path(),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err:#}");
+        }
+    }
+
     #[test]
     fn rejects_oversized_artifacts_before_download() {
         let gh = mock(vec![

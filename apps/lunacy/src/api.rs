@@ -958,7 +958,11 @@ fn redeploy_action(
     operation: &str,
 ) -> Response {
     use crate::daemon::{action_claim_path, github_client, resolve_github_repo};
-    if !run.deploy_only || !run.status.is_final() || run.pr_number.is_some() {
+    let retry_ci = operation == "Retry"
+        && !run.deploy_only
+        && run.status == model::RunStatus::Failure
+        && run.steps.is_empty();
+    if (!run.deploy_only && !retry_ci) || !run.status.is_final() || run.pr_number.is_some() {
         return actions_only_error();
     }
     let (cfg, root) = {
@@ -986,10 +990,71 @@ fn redeploy_action(
     let Some(gh) = github_client(&cfg, &run.project) else {
         return error_response(503, "GitHub authentication unavailable");
     };
+    if retry_ci {
+        if !project.is_enabled() {
+            return error_response(409, "Project is paused");
+        }
+        let action = match gh.failed_action(&repo, actions, id) {
+            Ok(Some(a))
+                if a.sha == run.sha
+                    && run.git_ref.as_ref() == Some(&a.branch)
+                    && a.history_id(&run.project) == run.id
+                    && !action_claim_path(&root, &run.project, &repo, a.workflow_id, id)
+                        .exists() =>
+            {
+                a
+            }
+            Ok(_) => {
+                return error_response(
+                    409,
+                    "Only a failed workflow on the current branch head can be retried",
+                )
+            }
+            Err(_) => return error_response(502, "Could not verify failed workflow with GitHub"),
+        };
+        let Some(next) = action.attempt.checked_add(1) else {
+            return actions_only_error();
+        };
+        let marker = crate::daemon::retry_marker(&root, &run.project, &repo, &action, next);
+        if std::fs::create_dir_all(marker.parent().expect("claim directory")).is_err() {
+            return error_response(500, "Cannot record workflow retry");
+        }
+        // Only a confirmed GitHub response authorizes the next attempt for deployment.
+        let pending = marker.with_added_extension("pending");
+        if marker.exists() {
+            return error_response(409, "Workflow retry already requested");
+        }
+        if let Err(e) = std::fs::File::create_new(&pending) {
+            return if e.kind() == std::io::ErrorKind::AlreadyExists {
+                error_response(409, "Workflow retry already requested")
+            } else {
+                error_response(500, "Cannot record workflow retry")
+            };
+        }
+        let result = gh.rerun_workflow(&repo, id);
+        if !matches!(result, Ok(201)) {
+            let _ = std::fs::remove_file(&pending);
+            return match result {
+                Ok(403) => error_response(403, "GitHub requires Actions: Write to retry workflows"),
+                Ok(409 | 422) => error_response(409, "GitHub cannot rerun this workflow"),
+                _ => error_response(502, "GitHub did not confirm workflow retry"),
+            };
+        }
+        if std::fs::rename(&pending, &marker).is_err() {
+            return error_response(500, "GitHub accepted retry but Lunacy could not record it");
+        }
+        return json_response(
+            202,
+            &json!({"queued":true,"project":run.project,"sha":run.sha,"run_id":run.id,"deploy_only":false,"workflow_attempt":next}),
+        );
+    }
     let action = match gh.verified_action(&repo, actions, id) {
         Ok(Some(a))
             if a.sha == run.sha
                 && run.git_ref.as_ref() == Some(&a.branch)
+                && (a.attempt == 1
+                    || crate::daemon::retry_marker(&root, &run.project, &repo, &a, a.attempt)
+                        .is_file())
                 && action_claim_path(&root, &run.project, &repo, a.workflow_id, id).is_file() =>
         {
             a
@@ -2144,7 +2209,7 @@ fn handle_webhook(state: &Arc<ApiState>, headers: &HeaderMap, body_bytes: &[u8])
                 full_name.as_deref(),
                 payload.workflow_run.filter(|run| {
                     run.id != 0
-                        && run.run_attempt == Some(1)
+                        && run.run_attempt.is_some_and(|n| n > 0)
                         && run.event == "push"
                         && match payload.action.as_deref() {
                             Some("requested" | "in_progress") => {

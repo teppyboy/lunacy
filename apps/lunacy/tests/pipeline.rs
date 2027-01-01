@@ -1731,7 +1731,7 @@ fn pipeline_notify_on_start_fires_while_finish_skipped_on_success_with_notify_on
             "expected only start embed on success: {got:?}"
         );
         assert_eq!(got[0]["username"], "StartAndFailBot");
-        assert_eq!(got[0]["embeds"][0]["title"], "demo started");
+        assert_eq!(got[0]["embeds"][0]["title"], "CI started · demo");
         assert!(got[0].get("content").is_none());
     }
 
@@ -1751,10 +1751,10 @@ fn pipeline_notify_on_start_fires_while_finish_skipped_on_success_with_notify_on
         3,
         "expected 1 start (ok) + 1 start (fail) + 1 finish (fail): {got:?}"
     );
-    assert_eq!(got[1]["embeds"][0]["title"], "demo started");
+    assert_eq!(got[1]["embeds"][0]["title"], "CI started · demo");
     assert!(got[2]["embeds"][0]["title"]
         .as_str()
         .unwrap()
-        .contains("demo failure"));
+        .contains("CI failed · demo"));
     assert_eq!(got[2]["content"], "<@&888>");
 }

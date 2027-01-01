@@ -1051,6 +1051,17 @@ pub(crate) fn action_claim_path(
         .join(format!("{workflow}-{run}"))
 }
 
+pub(crate) fn retry_marker(
+    root: &Path,
+    project: &str,
+    repo: &str,
+    run: &crate::report::ActionsRun,
+    attempt: u64,
+) -> PathBuf {
+    action_claim_path(root, project, repo, run.workflow_id, run.id)
+        .with_extension(format!("retry-{attempt}-{}", run.sha))
+}
+
 // The empty marker itself is the claim. Never remove it on cancellation or failure.
 fn claim_action(path: &Path) -> std::io::Result<bool> {
     std::fs::create_dir_all(path.parent().expect("claim directory"))?;
@@ -1604,6 +1615,18 @@ fn worker_loop(
                     for update in runs {
                         if shutdown.load(Ordering::SeqCst) {
                             break;
+                        }
+                        if update.run.attempt > 1
+                            && !retry_marker(
+                                &shared.lock().expect("shared").state_dir,
+                                &name,
+                                &repo,
+                                &update.run,
+                                update.run.attempt,
+                            )
+                            .is_file()
+                        {
+                            continue;
                         }
                         record_workflow(&shared, &name, &repo, &update, trigger);
                         if !update.deploy || running_tasks.len() >= project_max {

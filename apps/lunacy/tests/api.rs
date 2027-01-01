@@ -1521,7 +1521,7 @@ fn actions_only_dispatches_signed_eligible_workflow_runs() {
     }
     for (field, value) in [
         ("event", json!("pull_request")),
-        ("run_attempt", json!(2)),
+        ("run_attempt", json!(0)),
         ("status", json!("queued")),
         ("head_branch", json!("Master")),
         ("path", json!(".github/workflows/other.yml")),

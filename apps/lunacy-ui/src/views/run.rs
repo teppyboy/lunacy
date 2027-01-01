@@ -473,41 +473,57 @@ fn header(s: &State, k: &Kit, run: &Run, hair: f32, compact: bool, layout_w: f32
     } else {
         "Already running"
     };
-    let retry_btn = (can_manage && !run.status.is_running()).then(|| {
-        let retrying_this = s.retrying.as_deref() == Some(run.id.as_str());
-        let failed_like = matches!(
-            run.status,
-            RunStatus::Failure | RunStatus::Error | RunStatus::Cancelled
-        );
-        let label = if retrying_this {
-            "Retrying…"
-        } else if failed_like {
-            "Retry"
-        } else {
-            "Re-run"
-        };
-        let variant = if failed_like {
-            ButtonVariant::Submit
-        } else {
-            ButtonVariant::Outline
-        };
-        let retry_id = run.id.clone();
-        Button::new(label)
-            .icon(&icons::ROTATE_CW)
-            .variant(variant)
-            .control_size(ControlSize::Small)
-            .disabled(s.retrying.is_some() || project_at_limit)
-            .help(if project_at_limit {
-                limit_help
+    let workflow = run
+        .github_url
+        .as_deref()
+        .is_some_and(|url| url.contains("/actions/runs/"));
+    let remote_ci = workflow && !run.deploy_only && run.steps.is_empty();
+    let retry_btn = (can_manage
+        && !run.status.is_running()
+        && (!remote_ci || run.status == RunStatus::Failure))
+        .then(|| {
+            let retrying_this = s.retrying.as_deref() == Some(run.id.as_str());
+            let failed_like = matches!(
+                run.status,
+                RunStatus::Failure | RunStatus::Error | RunStatus::Cancelled
+            );
+            let label = if retrying_this {
+                "Retrying…"
+            } else if remote_ci {
+                "Retry workflow"
+            } else if workflow && run.deploy_only {
+                "Retry deploy"
             } else if failed_like {
-                "Re-run CI for this commit"
+                "Retry"
             } else {
-                "Re-run pipeline for this commit"
-            })
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| s.retry_run(&retry_id, tx))
-            .build(k)
-            .key("run-retry")
-    });
+                "Re-run"
+            };
+            let variant = if failed_like {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            };
+            let retry_id = run.id.clone();
+            Button::new(label)
+                .icon(&icons::ROTATE_CW)
+                .variant(variant)
+                .control_size(ControlSize::Small)
+                .disabled(s.retrying.is_some() || project_at_limit)
+                .help(if project_at_limit {
+                    limit_help
+                } else if remote_ci {
+                    "Re-run the failed workflow on GitHub"
+                } else if workflow && run.deploy_only {
+                    "Download verified artifacts and retry deployment"
+                } else if failed_like {
+                    "Re-run CI for this commit"
+                } else {
+                    "Re-run pipeline for this commit"
+                })
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| s.retry_run(&retry_id, tx))
+                .build(k)
+                .key("run-retry")
+        });
     let force_deploy_btn =
         (can_manage && !run.status.is_running() && run.pr_number.is_none() && has_deploy_step)
             .then(|| {

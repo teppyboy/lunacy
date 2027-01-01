@@ -16,6 +16,7 @@ const LOG_TAIL_LINES: usize = 30;
 
 pub struct Discord {
     url: String,
+    public_url: Option<String>,
     notify_on: DiscordNotifyOn,
     username: Option<String>,
     mention_on_failure: Option<String>,
@@ -32,6 +33,7 @@ impl Discord {
             .into();
         Ok(Discord {
             url: url.to_string(),
+            public_url: None,
             notify_on: DiscordNotifyOn::All,
             username: None,
             mention_on_failure: None,
@@ -54,8 +56,24 @@ impl Discord {
         }
     }
 
+    pub fn with_public_url(mut self, base: Option<&str>) -> Self {
+        self.public_url = base
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned);
+        self
+    }
+
+    fn post_run(&self, run: &Run, mut payload: serde_json::Value) -> Result<()> {
+        if let Some(base) = &self.public_url {
+            payload["embeds"][0]["url"] =
+                json!(format!("{}/#/runs/{}", base.trim_end_matches('/'), run.id));
+        }
+        self.post(payload)
+    }
+
     pub fn notify_start(&self, run: &Run, repo: Option<&str>) -> Result<()> {
-        self.post(start_payload(run, repo, self.username.as_deref()))
+        self.post_run(run, start_payload(run, repo, self.username.as_deref()))
     }
 
     pub fn notify_finish(
@@ -67,13 +85,16 @@ impl Discord {
         if !self.should_notify_finish(run.status) {
             return Ok(());
         }
-        self.post(finish_payload_with_options(
+        self.post_run(
             run,
-            repo,
-            state_dir,
-            self.username.as_deref(),
-            self.mention_on_failure.as_deref(),
-        ))
+            finish_payload_with_options(
+                run,
+                repo,
+                state_dir,
+                self.username.as_deref(),
+                self.mention_on_failure.as_deref(),
+            ),
+        )
     }
 
     pub fn send_test(&self, project: Option<&str>) -> Result<()> {
@@ -129,30 +150,78 @@ fn attach_username(payload: &mut serde_json::Value, username: Option<&str>) {
     }
 }
 
+fn run_payload(
+    run: &Run,
+    repo: Option<&str>,
+    username: Option<&str>,
+    status: &str,
+    color: u32,
+) -> serde_json::Value {
+    use crate::model::Phase;
+    let mode = if run.deploy_only {
+        "Deploy only"
+    } else if run
+        .steps
+        .iter()
+        .any(|s| s.phase == Phase::Deploy && s.status != StepStatus::Skipped)
+        && run.deploy_skipped_reason.is_none()
+    {
+        if run.steps.iter().any(|s| s.phase == Phase::Ci) {
+            "Pipeline"
+        } else {
+            "Deploy"
+        }
+    } else {
+        "CI"
+    };
+    let short: String = run.sha.chars().take(7).collect();
+    let mut description = match repo {
+        Some(repo) => format!(
+            "[{repo} · {short}](https://github.com/{repo}/commit/{})",
+            run.sha
+        ),
+        None => format!("`{short}`"),
+    };
+    if let Some(subject) = run.subject.lines().next() {
+        description.push_str(&format!("\n{}", truncate(subject, 140)));
+    }
+    if let Some(reason) = crate::model::sanitize_trigger_reason(run.trigger_reason.as_deref()) {
+        description.push_str(&format!("\nTrigger: {}", truncate(&reason, 180)));
+    }
+    let started = if run.deploy_only
+        && run
+            .github_url
+            .as_deref()
+            .is_some_and(|url| url.contains("/actions/runs/"))
+        && run.id.contains("-gh-")
+    {
+        "Workflow started"
+    } else {
+        "Started"
+    };
+    description.push_str(&format!("\n{started} <t:{}:R>", run.started_at));
+    let mut payload = json!({
+        "embeds": [{
+            "title": truncate(&format!("{mode} {status} · {}", run.project), 256),
+            "color": color,
+            "description": truncate(&description, 900),
+            "footer": {"text": truncate(&format!("Run {}", run.id), 120)},
+        }],
+        "allowed_mentions": { "parse": [] },
+    });
+    if let Some(url) = &run.github_url {
+        payload["embeds"][0]["url"] = json!(url);
+    }
+    attach_username(&mut payload, username);
+    payload
+}
+
 pub(crate) fn start_payload(
     run: &Run,
     repo: Option<&str>,
     username: Option<&str>,
 ) -> serde_json::Value {
-    let mut description = format!(
-        "{} `{}` — {}",
-        repo.map(|r| format!("{r} ")).unwrap_or_default(),
-        &run.sha[..run.sha.len().min(7)],
-        truncate(&run.subject, 200)
-    );
-    if let Some(reason) = crate::model::sanitize_trigger_reason(run.trigger_reason.as_deref()) {
-        description.push_str(&format!("\nTrigger: {reason}"));
-    }
-    let mut payload = json!({
-        "embeds": [{
-            "title": format!("{} started", run.project),
-            "color": 0x3498DB,
-            "description": description,
-        }],
-        "allowed_mentions": { "parse": [] },
-    });
-    attach_username(&mut payload, username);
-    payload
+    run_payload(run, repo, username, "started", 0x3498DB)
 }
 
 pub(crate) fn test_payload(project: Option<&str>, username: Option<&str>) -> serde_json::Value {
@@ -189,28 +258,22 @@ pub(crate) fn finish_payload_with_options(
     mention_on_failure: Option<&str>,
 ) -> serde_json::Value {
     let (status_text, color) = match run.status {
-        RunStatus::Success => ("success", 0x2ECC71),
-        RunStatus::Failure => ("failure", 0xE74C3C),
+        RunStatus::Success => ("succeeded", 0x2ECC71),
+        RunStatus::Failure => ("failed", 0xE74C3C),
         RunStatus::Error => ("error", 0xE67E22),
         RunStatus::Cancelled => ("cancelled", 0x95A5A6),
         RunStatus::Queued | RunStatus::InProgress | RunStatus::Running => ("running", 0x3498DB),
     };
-    let link = match repo {
-        Some(repo) => format!("[{repo}](https://github.com/{repo}/commit/{})", run.sha),
-        None => format!("`{}`", &run.sha[..run.sha.len().min(7)]),
+    let mut payload = run_payload(run, repo, username, status_text, color);
+    let elapsed = run.duration_secs();
+    let duration = if elapsed < 60 {
+        format!("{elapsed}s")
+    } else {
+        format!("{}m {}s", elapsed / 60, elapsed % 60)
     };
-    let mut fields = vec![
-        json!({ "name": "Commit", "value": format!("{} `{}`", link, &run.sha[..run.sha.len().min(7)]), "inline": true }),
-        json!({ "name": "Result", "value": status_text, "inline": true }),
-        json!({ "name": "Duration", "value": format!("{}s", run.duration_secs()), "inline": true }),
-    ];
-    if let Some(reason) = crate::model::sanitize_trigger_reason(run.trigger_reason.as_deref()) {
-        fields.push(json!({
-            "name": "Trigger",
-            "value": truncate(&reason, MAX_FIELD),
-            "inline": false,
-        }));
-    }
+    payload["embeds"][0]["footer"]["text"] =
+        json!(truncate(&format!("{duration} · Run {}", run.id), 120));
+    let mut fields = Vec::new();
     let highlight = run
         .failed()
         .or_else(|| run.steps.iter().find(|s| s.status == StepStatus::Cancelled));
@@ -229,38 +292,44 @@ pub(crate) fn finish_payload_with_options(
             "value": truncate(&where_, MAX_FIELD),
             "inline": false,
         }));
+    } else if matches!(run.status, RunStatus::Failure | RunStatus::Error) {
+        if let Some(reason) = run.failed_step.as_deref().filter(|s| !s.trim().is_empty()) {
+            fields.push(json!({"name": "Cause", "value": truncate(reason, MAX_FIELD)}));
+        }
+    }
+    if let Some(reason) = run
+        .deploy_skipped_reason
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        fields.push(json!({"name": "Deploy skipped", "value": truncate(reason, 300)}));
+    }
+    if !run.steps.is_empty() {
+        let steps = run
+            .steps
+            .iter()
+            .map(|s| {
+                let phase = if s.phase == crate::model::Phase::Ci {
+                    "CI"
+                } else {
+                    "Deploy"
+                };
+                let suffix = if s.status == StepStatus::Skipped {
+                    " · Skipped"
+                } else {
+                    ""
+                };
+                format!("{} {phase} · {}{suffix}", s.status.emoji(), s.name)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fields.push(json!({"name": "Steps", "value": truncate(&steps, MAX_FIELD)}));
     }
     let log = failing_tail(state_dir, run, LOG_TAIL_LINES);
     if !log.is_empty() {
-        fields.push(json!({
-            "name": format!("Log tail ({LOG_TAIL_LINES} lines)"),
-            "value": truncate(&log, MAX_FIELD),
-            "inline": false,
-        }));
+        fields.push(json!({"name": "Last output", "value": log}));
     }
-    fields.push(json!({
-        "name": "Steps",
-        "value": truncate(
-            &run.steps
-                .iter()
-                .map(|s| format!("{} {}", s.status.emoji(), s.name))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            MAX_FIELD
-        ),
-        "inline": false,
-    }));
-
-    let mut payload = json!({
-        "embeds": [{
-            "title": truncate(&format!("{} {} — {}", run.project, status_text, truncate(&run.subject, 120)), 256),
-            "color": color,
-            "fields": fields,
-            "footer": { "text": format!("{} · {}", run.project, run.id) },
-        }],
-        "allowed_mentions": { "parse": [] },
-    });
-    attach_username(&mut payload, username);
+    payload["embeds"][0]["fields"] = json!(fields);
     if matches!(run.status, RunStatus::Failure | RunStatus::Error) {
         if let Some(mention) = mention_on_failure.map(str::trim).filter(|s| !s.is_empty()) {
             payload["content"] = json!(truncate(mention, MAX_CONTENT));
@@ -292,14 +361,35 @@ fn failing_tail(state_dir: &std::path::Path, run: &Run, lines: usize) -> String 
     if text.trim().is_empty() {
         return String::new();
     }
-    format!("```\n{}\n```", text.replace("```", "'''"))
+    let text = text.replace("```", "'''");
+    let mut remaining = MAX_FIELD - 8;
+    let tail: String = text
+        .chars()
+        .rev()
+        .take_while(|c| {
+            if c.len_utf16() > remaining {
+                return false;
+            }
+            remaining -= c.len_utf16();
+            true
+        })
+        .collect();
+    format!("```\n{}\n```", tail.chars().rev().collect::<String>())
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
+    if s.encode_utf16().count() <= max {
+        return s.to_owned();
     }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    let mut out = String::new();
+    let mut units = 1;
+    for c in s.chars() {
+        units += c.len_utf16();
+        if units > max {
+            break;
+        }
+        out.push(c);
+    }
     out.push('…');
     out
 }
@@ -340,6 +430,25 @@ mod tests {
         run.status = RunStatus::Failure;
         run.finished_at = Some(run.started_at + 42);
         run
+    }
+
+    #[test]
+    fn artifact_failure_is_not_a_failed_deploy_step() {
+        let mut run = failed_run();
+        run.deploy_only = true;
+        run.status = RunStatus::Error;
+        run.steps[1].phase = Phase::Deploy;
+        for step in &mut run.steps {
+            step.status = StepStatus::Skipped;
+        }
+        run.failed_step = Some("GitHub Actions artifacts: build.zip missing".into());
+        let payload = finish_payload(&run, None, std::path::Path::new("."));
+        let embed = &payload["embeds"][0];
+        assert_eq!(embed["title"], "Deploy only error · frostedge");
+        assert_eq!(embed["fields"][0]["name"], "Cause");
+        assert_eq!(embed["fields"][0]["value"], run.failed_step.unwrap());
+        assert!(embed.to_string().contains("Skipped"));
+        assert!(!embed.to_string().contains("Failed at"));
     }
 
     #[test]
@@ -438,14 +547,8 @@ mod tests {
         let payload = finish_payload(&run, Some("owner/demo"), dir.path());
         let embed = &payload["embeds"][0];
         assert_eq!(embed["color"], 0x95A5A6);
-        assert!(embed["title"].as_str().unwrap().contains("demo cancelled"));
+        assert_eq!(embed["title"], "CI cancelled · demo");
         let fields = embed["fields"].as_array().unwrap();
-        assert!(
-            fields
-                .iter()
-                .any(|f| f["name"] == "Result" && f["value"] == "cancelled"),
-            "{fields:?}"
-        );
         assert!(
             fields
                 .iter()
@@ -455,7 +558,7 @@ mod tests {
         let steps_val = fields.iter().find(|f| f["name"] == "Steps").unwrap()["value"]
             .as_str()
             .unwrap();
-        assert!(steps_val.contains("🚫 Build"), "{steps_val}");
+        assert!(steps_val.contains("🚫 CI · Build"), "{steps_val}");
     }
 
     #[test]
@@ -779,11 +882,10 @@ mod tests {
         );
         let finish_without = finish_payload(&run, Some("owner/demo"), dir.path());
         assert!(
-            !finish_without["embeds"][0]["fields"]
-                .as_array()
+            !finish_without["embeds"][0]["description"]
+                .as_str()
                 .unwrap()
-                .iter()
-                .any(|f| f["name"] == "Trigger"),
+                .contains("Trigger: GitHub PR #42 opened by octocat"),
             "{finish_without}"
         );
 
@@ -798,13 +900,10 @@ mod tests {
         );
         let finish_with = finish_payload(&run, Some("owner/demo"), dir.path());
         assert!(
-            finish_with["embeds"][0]["fields"]
-                .as_array()
+            finish_with["embeds"][0]["description"]
+                .as_str()
                 .unwrap()
-                .iter()
-                .any(|f| f["name"] == "Trigger"
-                    && f["value"] == "GitHub PR #42 opened by octocat"
-                    && f["inline"] == false),
+                .contains("Trigger: GitHub PR #42 opened by octocat"),
             "{finish_with}"
         );
     }

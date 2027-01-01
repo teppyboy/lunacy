@@ -380,6 +380,14 @@ pub fn run_pipeline_spec(ctx: &Ctx<'_>, project: &ProjectCfg, spec: &RunSpec) ->
 
     let discord = ctx.cfg.discord_for(project).and_then(|resolved| {
         Discord::from_resolved(&resolved)
+            .map(|d| {
+                d.with_public_url(
+                    ctx.cfg
+                        .server
+                        .as_ref()
+                        .and_then(|s| s.public_url.as_deref()),
+                )
+            })
             .ok()
             .map(|d| (Arc::new(d), resolved.notify_on_start))
     });
@@ -2057,6 +2065,7 @@ mod tests {
             action: Some(crate::report::ActionsRun {
                 id: 1,
                 workflow_id: 2,
+                attempt: 1,
                 created_at: 1,
                 sha: run.sha.clone(),
                 branch: project.branch.clone(),
